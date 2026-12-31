@@ -16,11 +16,13 @@ import json
 import logging
 import math
 import os
+import re
 import secrets
 import shutil
 import sqlite3
 import stat
 import struct
+import tempfile
 import threading
 import time
 import uuid
@@ -591,8 +593,24 @@ class VoiceIntakeCapacityError(RuntimeError):
     """Durable voice-intake storage has reached its admission limit."""
 
 
+class VoiceSegmentsMissingError(RuntimeError):
+    """A multi-segment recording finalize found missing or mismatched segments."""
+
+    def __init__(self, missing_segments: Sequence[int]) -> None:
+        self.missing_segments = tuple(missing_segments)
+        super().__init__(f"missing voice segments: {', '.join(map(str, self.missing_segments))}")
+
+
 class SessionDeletedError(RuntimeError):
     """The owner deleted this conversation; nothing may land in it again."""
+
+
+VOICE_SEGMENT_RATE: Final = 16_000
+VOICE_SEGMENT_MAX_COUNT: Final = 60
+VOICE_SEGMENT_MAX_BYTES: Final = VOICE_SEGMENT_RATE * 2 * 600
+VOICE_STAGING_TTL_S: Final = 2 * 3600.0
+_SEGMENT_GROUP_PATTERN: Final = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+_SEGMENT_SHA256_PATTERN: Final = re.compile(r"^[0-9a-f]{64}$")
 
 
 #: How long one statement waits on the database's write lock before it fails.
@@ -1738,7 +1756,14 @@ class MemoryStore:
             if voice_intake_max_turns is not None
             else int(os.environ.get("THERAPY_VOICE_INTAKE_MAX_TURNS", "256"))
         )
-        if self._voice_intake_max_bytes <= 0 or self._voice_intake_max_turns <= 0:
+        self._voice_segment_max_bytes = int(
+            os.environ.get("THERAPY_VOICE_SEGMENT_MAX_BYTES", str(256 * 1024 * 1024))
+        )
+        if (
+            self._voice_intake_max_bytes <= 0
+            or self._voice_intake_max_turns <= 0
+            or self._voice_segment_max_bytes <= 0
+        ):
             raise ValueError("voice intake admission limits must be positive")
         self._thread_local = threading.local()
         self._admitted_pending_voice_lock = threading.Lock()
@@ -2952,6 +2977,218 @@ class MemoryStore:
                     raise ValueError("client_turn_id conflicts with accepted audio")
         return record
 
+    def _validated_segment_dir(self, session_id: str, group_id: str) -> tuple[str, Path]:
+        try:
+            canonical_session_id = uuid.UUID(hex=session_id).hex
+        except (AttributeError, ValueError) as exc:
+            raise ValueError("session_id must be canonical UUID hex") from exc
+        if canonical_session_id != session_id:
+            raise ValueError("session_id must be canonical UUID hex")
+        if not group_id or not _SEGMENT_GROUP_PATTERN.fullmatch(group_id):
+            raise ValueError("group_id must contain 1..128 safe characters")
+        if group_id in (".", "..") or ".." in group_id:
+            raise ValueError("group_id must not traverse directories")
+        directory = confined_data_path(
+            self._audio_dir / canonical_session_id / ".segments" / group_id
+        )
+        return canonical_session_id, directory
+
+    def _sweep_abandoned_voice_segments(self, *, now: float | None = None) -> int:
+        """Delete stale unfinalized staged segment directories and return live bytes."""
+        cutoff = (time.time() if now is None else now) - VOICE_STAGING_TTL_S
+        total_bytes = 0
+        if not self._audio_dir.exists():
+            return 0
+        for session_dir in self._audio_dir.iterdir():
+            segments_root = session_dir / ".segments"
+            if not segments_root.is_dir():
+                continue
+            for group_dir in list(segments_root.iterdir()):
+                if not group_dir.is_dir():
+                    continue
+                newest_mtime = 0.0
+                group_bytes = 0
+                for child in group_dir.iterdir():
+                    try:
+                        stat = child.stat()
+                    except OSError:
+                        continue
+                    newest_mtime = max(newest_mtime, stat.st_mtime)
+                    if child.suffix == ".pcm":
+                        group_bytes += stat.st_size
+                if newest_mtime == 0.0:
+                    try:
+                        newest_mtime = group_dir.stat().st_mtime
+                    except OSError:
+                        newest_mtime = 0.0
+                if newest_mtime < cutoff:
+                    shutil.rmtree(group_dir, ignore_errors=True)
+                else:
+                    total_bytes += group_bytes
+        return total_bytes
+
+    def stage_voice_segment(
+        self,
+        session_id: str,
+        group_id: str,
+        segment_index: int,
+        pcm: bytes,
+        sample_rate: int = VOICE_SEGMENT_RATE,
+        *,
+        existing: bool = False,
+    ) -> dict[str, object]:
+        """Stage one bounded PCM segment of an in-progress multi-segment recording.
+
+        Staged segments live outside `voice_intake` (under `audio/<session>/.segments/`)
+        until the user explicitly finishes the recording and calls `finalize_voice_segments`,
+        so abandoned or cancelled recordings never auto-commit or block ordinal intake.
+        """
+        canonical_session_id, group_dir = self._validated_segment_dir(session_id, group_id)
+        if isinstance(segment_index, bool) or not (0 <= segment_index < VOICE_SEGMENT_MAX_COUNT):
+            raise ValueError("segment_index out of range")
+        if sample_rate != VOICE_SEGMENT_RATE:
+            raise ValueError("sample_rate must be 16000")
+        if not pcm or len(pcm) % 2 or len(pcm) > VOICE_SEGMENT_MAX_BYTES:
+            raise ValueError("pcm must be non-empty 16-bit mono audio within segment limit")
+
+        digest = hashlib.sha256(pcm).hexdigest()
+        with self._connect() as connection:
+            with _voice_write(connection):
+                if _session_deleted(connection, canonical_session_id):
+                    raise SessionDeletedError(canonical_session_id)
+                if existing and not self.has_session(canonical_session_id):
+                    raise KeyError(canonical_session_id)
+                segment_path = confined_data_path(group_dir / f"{segment_index:04d}.pcm")
+                if segment_path.exists():
+                    existing_bytes = segment_path.read_bytes()
+                    if hashlib.sha256(existing_bytes).hexdigest() == digest:
+                        return {
+                            "status": "staged",
+                            "group_id": group_id,
+                            "segment_index": segment_index,
+                            "sha256": digest,
+                            "bytes": len(pcm),
+                        }
+                    raise ValueError("segment conflicts with staged audio")
+                staged_bytes = self._sweep_abandoned_voice_segments()
+                if staged_bytes + len(pcm) > self._voice_segment_max_bytes:
+                    raise VoiceIntakeCapacityError("staged voice segment storage is full")
+                group_dir.mkdir(parents=True, exist_ok=True)
+                fd, tmp_name = tempfile.mkstemp(
+                    dir=group_dir, prefix=f".{segment_index:04d}-", suffix=".tmp"
+                )
+                tmp_path = Path(tmp_name)
+                try:
+                    with os.fdopen(fd, "wb") as handle:
+                        handle.write(pcm)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    os.replace(tmp_path, segment_path)
+                except BaseException:
+                    tmp_path.unlink(missing_ok=True)
+                    raise
+        return {
+            "status": "staged",
+            "group_id": group_id,
+            "segment_index": segment_index,
+            "sha256": digest,
+            "bytes": len(pcm),
+        }
+
+    def finalize_voice_segments(
+        self,
+        session_id: str,
+        group_id: str,
+        *,
+        total_segments: int,
+        segment_sha256s: Sequence[str],
+        stitched_sha256: str | None = None,
+        client_turn_id: str | None = None,
+        persona: str | None = None,
+        lease_g: int = 0,
+        capture_mode: str | None = "manual",
+        existing: bool = False,
+    ) -> VoiceIntakeRecord:
+        """Verify and stitch staged segments `0..total_segments-1` into one durable voice intake."""
+        canonical_session_id, group_dir = self._validated_segment_dir(session_id, group_id)
+        if isinstance(total_segments, bool) or not (1 <= total_segments <= VOICE_SEGMENT_MAX_COUNT):
+            raise ValueError("total_segments out of range")
+        if len(segment_sha256s) != total_segments or any(
+            not _SEGMENT_SHA256_PATTERN.fullmatch(item) for item in segment_sha256s
+        ):
+            raise ValueError("segment_sha256s must match total_segments hex digests")
+        if stitched_sha256 is not None and not _SEGMENT_SHA256_PATTERN.fullmatch(stitched_sha256):
+            raise ValueError("stitched_sha256 must be a hex sha256 digest")
+        turn_id = client_turn_id or group_id
+        if not turn_id or len(turn_id) > 256:
+            raise ValueError("client_turn_id must contain 1..256 characters")
+
+        with self._connect() as connection:
+            with _voice_write(connection):
+                if _session_deleted(connection, canonical_session_id):
+                    shutil.rmtree(group_dir, ignore_errors=True)
+                    raise SessionDeletedError(canonical_session_id)
+                if existing and not self.has_session(canonical_session_id):
+                    raise KeyError(canonical_session_id)
+                already = connection.execute(
+                    "SELECT * FROM voice_intake WHERE client_turn_id = ?",
+                    (turn_id,),
+                ).fetchone()
+                if already is not None:
+                    record = _voice_intake_record(already)
+                    if record.session_id != canonical_session_id or (
+                        stitched_sha256 is not None and record.sha256 != stitched_sha256
+                    ):
+                        raise ValueError("client_turn_id conflicts with accepted audio")
+                    shutil.rmtree(group_dir, ignore_errors=True)
+                    return record
+
+                missing: list[int] = []
+                pieces: list[bytes] = []
+                total_bytes = 0
+                for index in range(total_segments):
+                    segment_path = confined_data_path(group_dir / f"{index:04d}.pcm")
+                    if not segment_path.is_file():
+                        missing.append(index)
+                        continue
+                    chunk = segment_path.read_bytes()
+                    if (
+                        not chunk
+                        or len(chunk) % 2
+                        or hashlib.sha256(chunk).hexdigest() != segment_sha256s[index]
+                    ):
+                        missing.append(index)
+                        continue
+                    total_bytes += len(chunk)
+                    if total_bytes > self._voice_intake_max_bytes:
+                        raise VoiceIntakeCapacityError("durable voice intake storage is full")
+                    pieces.append(chunk)
+                if missing:
+                    raise VoiceSegmentsMissingError(missing)
+                stitched = b"".join(pieces)
+                if stitched_sha256 is not None and hashlib.sha256(stitched).hexdigest() != stitched_sha256:
+                    raise ValueError("stitched audio digest conflicts with staged segments")
+
+        record = self.accept_voice_intake(
+            canonical_session_id,
+            turn_id,
+            stitched,
+            VOICE_SEGMENT_RATE,
+            persona=persona,
+            lease_g=lease_g,
+            capture_mode=capture_mode,
+        )
+        shutil.rmtree(group_dir, ignore_errors=True)
+        return record
+
+    def discard_voice_segments(self, session_id: str, group_id: str) -> bool:
+        """Delete staged segments for a cancelled or discarded multi-segment recording."""
+        _, group_dir = self._validated_segment_dir(session_id, group_id)
+        if not group_dir.exists():
+            return False
+        shutil.rmtree(group_dir, ignore_errors=True)
+        return True
+
     def record_stream_provenance(
         self, session_id: str, client_turn_id: str, sha256: str, provenance: str
     ) -> bool:
@@ -3080,7 +3317,7 @@ class MemoryStore:
                 for row in rows:
                     turn_id = cast(str, row["client_turn_id"])
                     byte_count = cast(int, row["byte_count"])
-                    if claimed_bytes + byte_count > max_bytes:
+                    if claimed and claimed_bytes + byte_count > max_bytes:
                         break
                     if departure is not None and not departure.reserve((turn_id,)):
                         break

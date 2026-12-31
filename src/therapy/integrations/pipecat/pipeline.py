@@ -429,6 +429,7 @@ from therapy.perception.stt import (
     kokoro_cpu_threads,
     latin_speech,
     local_stt_backend,
+    quality_of_parts,
     should_keep_anchored_redecode,
     whisper_cpu_threads,
     whisper_model,
@@ -2789,6 +2790,7 @@ class UserFloorLease:
         self._execution = execution
         self._manual_turn: str | None = None
         self._manual_until = 0.0
+        self._manual_sample_offset: int | None = None
         self.manual_ended_at = 0.0
 
     @property
@@ -2825,9 +2827,22 @@ class UserFloorLease:
         """How long the floor has been held without a break."""
         return self._now() - self._since if self.active else 0.0
 
-    def acquire(self, turn_id: str, seq: int, *, manual: bool = False) -> bool:
+    def acquire(
+        self,
+        turn_id: str,
+        seq: int,
+        *,
+        manual: bool = False,
+        sample_offset: int | None = None,
+    ) -> bool:
         """Taken, or renewed, for this message of `turn_id`; False for one older than
-        the message that holds it."""
+        the message that holds it.
+
+        For manual recordings, advancing `sample_offset` proves real PCM capture is
+        progressing (including multi-segment recordings past 10 minutes), rolling the
+        manual ceiling forward while keeping the 5 s heartbeat TTL strict. Legacy
+        callers without `sample_offset` retain the 600 s wall-clock cap.
+        """
         now = self._now()
         if self._key is not None and self._key[0] == turn_id and seq < self._key[1]:
             return False
@@ -2836,6 +2851,15 @@ class UserFloorLease:
         if manual and turn_id != self._manual_turn:
             self._manual_turn = turn_id
             self._manual_until = now + _MAX_MANUAL_TURN_S
+            self._manual_sample_offset = sample_offset
+        elif (
+            manual
+            and turn_id == self._manual_turn
+            and sample_offset is not None
+            and (self._manual_sample_offset is None or sample_offset > self._manual_sample_offset)
+        ):
+            self._manual_sample_offset = sample_offset
+            self._manual_until = max(self._manual_until, now + _MAX_MANUAL_TURN_S)
         if turn_id == self._manual_turn and now >= self._manual_until:
             return False
         if not self.active:
@@ -4503,7 +4527,110 @@ class MultilingualWhisperSTTService(WhisperSTTService):
             or self._claim_is_current(turn, claim)
         )
 
+    _STT_WINDOW_BYTES: Final = 300 * 16_000 * 2  # 5 min @ 16 kHz mono int16 (9.6 MB << 32 MB IPC)
+
     async def _decode_audio(
+        self,
+        pcm_int16: bytes,
+        samples: NDArray[np.float32] | None,
+        no_speech: float,
+        *,
+        remote: bool,
+        claim: str | None,
+        language: str | None = None,
+        turn_id: str | None = None,
+        billing_turn_id: str | None = None,
+        redecode: bool = False,
+    ) -> DecodedUtterance:
+        """One pass on the active backend, with its ordinary execution budget.
+
+        Recordings longer than `_STT_WINDOW_BYTES` (e.g. multi-segment stitched
+        click-to-talk turns) are decoded in contiguous 5-minute windows so every
+        backend (inference IPC 32 MB limit, Parakeet ONNX RAM, and Scribe session
+        limits) handles arbitrary durations cleanly.
+        """
+        if len(pcm_int16) > self._STT_WINDOW_BYTES:
+            return await self._decode_audio_windowed(
+                pcm_int16,
+                no_speech,
+                remote=remote,
+                claim=claim,
+                language=language,
+                turn_id=turn_id,
+                billing_turn_id=billing_turn_id,
+                redecode=redecode,
+            )
+        return await self._decode_audio_single(
+            pcm_int16,
+            samples,
+            no_speech,
+            remote=remote,
+            claim=claim,
+            language=language,
+            turn_id=turn_id,
+            billing_turn_id=billing_turn_id,
+            redecode=redecode,
+        )
+
+    async def _decode_audio_windowed(
+        self,
+        pcm_int16: bytes,
+        no_speech: float,
+        *,
+        remote: bool,
+        claim: str | None,
+        language: str | None = None,
+        turn_id: str | None = None,
+        billing_turn_id: str | None = None,
+        redecode: bool = False,
+    ) -> DecodedUtterance:
+        parts: list[DecodedUtterance] = []
+        chosen_language = language
+        window_size = self._STT_WINDOW_BYTES
+        for offset in range(0, len(pcm_int16), window_size):
+            chunk = pcm_int16[offset : offset + window_size]
+            if not chunk:
+                continue
+            part = await self._decode_audio_single(
+                chunk,
+                None,
+                no_speech,
+                remote=remote,
+                claim=claim,
+                language=chosen_language,
+                turn_id=None,
+                billing_turn_id=billing_turn_id,
+                redecode=redecode,
+            )
+            parts.append(part)
+            if chosen_language is None and part.text.strip() and part.language:
+                chosen_language = part.language
+        texts = [part.text.strip() for part in parts if part.text.strip()]
+        combined_text = " ".join(texts)
+        qualities: list[TranscriptQuality] = [
+            part.quality for part in parts if part.text.strip()
+        ]
+        combined_quality: TranscriptQuality = (
+            quality_of_parts(qualities) if qualities else "empty"
+        )
+        detected_language = chosen_language or next(
+            (part.language for part in parts if part.language), None
+        )
+        probs = [part.language_probability for part in parts if part.text.strip()]
+        recognizer = next((part.recognizer for part in parts if part.recognizer), None)
+        return DecodedUtterance(
+            text=combined_text,
+            language=detected_language,
+            language_probability=max(probs, default=0.0),
+            segments=sum(part.segments for part in parts),
+            implausible=sum(part.implausible for part in parts),
+            rejected=bool(parts) and all(part.rejected for part in parts),
+            no_speech_threshold=no_speech,
+            quality=combined_quality,
+            recognizer=recognizer,
+        )
+
+    async def _decode_audio_single(
         self,
         pcm_int16: bytes,
         samples: NDArray[np.float32] | None,
@@ -17273,13 +17400,15 @@ class HeldTurnBuffer:
         )
         self._note_seq(seq)
 
-    def add_chunk(self, pcm: bytes, seq: object = None) -> None:
+    def add_chunk(
+        self, pcm: bytes, seq: object = None, *, enforce_limit: bool = True
+    ) -> None:
         if self._refused is not None:
             return
         self._note_seq(seq)
         if self._refused is not None:
             return
-        if self._held_bytes + len(pcm) > _HELD_TURN_MAX_BYTES:
+        if enforce_limit and self._held_bytes + len(pcm) > _HELD_TURN_MAX_BYTES:
             self._refused = "too_long"
             self._chunks = []
             self._held_bytes = 0
@@ -18010,9 +18139,11 @@ class _SynthesisBuffer:
 class _LiveAnswerPlayout:
     context: _SynthesisBuffer
     session_id: str
-    turn_id: int
+    turn_id: int | None
     generation: str
     sample_rate: int
+    execution_id: str | None = None
+    stream_id: str | None = None
     source_samples: int = 0
     output_samples: int = 0
     output_rate: int = 0
@@ -18020,13 +18151,21 @@ class _LiveAnswerPlayout:
     output_stopped: bool = False
 
     def message(self, phase: Literal["start", "end"]) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "type": "answer_playout",
             "phase": phase,
             "session_id": self.session_id,
-            "answer_turn_id": self.turn_id,
             "owner_generation": self.generation,
         }
+        if self.turn_id is not None:
+            payload["answer_turn_id"] = self.turn_id
+        # Emit execution/stream correlation only on streamed replies so non-streamed
+        # payloads remain byte-identical for existing clients and tests.
+        if self.stream_id is not None:
+            payload["stream_id"] = self.stream_id
+            if self.execution_id is not None:
+                payload["execution_id"] = self.execution_id
+        return payload
 
 
 @dataclass(slots=True)
@@ -18170,6 +18309,8 @@ class AssistantVoiceArchiver(FrameProcessor):
         self._expected = False
         self._playout_generation: Callable[[], str] | None = None
         self._playout: _LiveAnswerPlayout | None = None
+        #: Streamed playouts that finished transport output before `_bind()` supplied turn_id.
+        self._deferred_playout_ends: OrderedDict[str, tuple[_LiveAnswerPlayout, bool]] = OrderedDict()
         self._live_speaking_active: dict[str, dict[str, object]] = {}
         #: Who each voice still to be heard belongs to, by the frame that starts it, and the
         #: start the output has reached.
@@ -18218,10 +18359,22 @@ class AssistantVoiceArchiver(FrameProcessor):
         if not context.chunks:
             execution = context.execution
             transcript = self._pending_transcripts.get(execution.execution_id)
-            session = None if transcript is None else transcript.message.get("session_id")
-            if isinstance(session, str) and execution.turn_id is not None:
+            session = (
+                execution.session_id
+                if isinstance(execution.session_id, str) and execution.session_id
+                else (None if transcript is None else transcript.message.get("session_id"))
+            )
+            if isinstance(session, str) and (
+                execution.turn_id is not None or execution.stream_id is not None
+            ):
                 live = _LiveAnswerPlayout(
-                    context, session, execution.turn_id, generation(), frame.sample_rate,
+                    context,
+                    session,
+                    execution.turn_id,
+                    generation(),
+                    frame.sample_rate,
+                    execution_id=execution.execution_id,
+                    stream_id=execution.stream_id,
                 )
                 self._playout = live
                 await self.push_frame(OutputTransportMessageUrgentFrame(message=live.message("start")))
@@ -18449,6 +18602,11 @@ class AssistantVoiceArchiver(FrameProcessor):
         if live is None:
             return
         self._playout = None
+        if live.turn_id is None and live.execution_id is not None and completed:
+            self._deferred_playout_ends[live.execution_id] = (live, completed)
+            while len(self._deferred_playout_ends) > _STREAM_PLAYOUTS_KEPT:
+                self._deferred_playout_ends.popitem(last=False)
+            return
         await self.push_frame(OutputTransportMessageUrgentFrame(message={
             **live.message("end"),
             "completed": completed,
@@ -18569,6 +18727,17 @@ class AssistantVoiceArchiver(FrameProcessor):
             playout.turn_id = frame.turn_id
         if (live_identity := self._live_speaking_active.get(frame.execution_id)) is not None:
             live_identity["id"] = frame.turn_id
+        if self._playout is not None and self._playout.execution_id == frame.execution_id:
+            self._playout.turn_id = frame.turn_id
+        deferred_end = self._deferred_playout_ends.pop(frame.execution_id, None)
+        if deferred_end is not None:
+            parked_playout, parked_completed = deferred_end
+            parked_playout.turn_id = frame.turn_id
+            await self.push_frame(OutputTransportMessageUrgentFrame(message={
+                **parked_playout.message("end"),
+                "completed": parked_completed and frame.interrupted_reason is None,
+                "audio_ms": round(parked_playout.source_samples * 1_000 / parked_playout.sample_rate),
+            }))
         for execution in executions:
             if execution.execution_id != frame.execution_id:
                 continue
@@ -18816,6 +18985,9 @@ class AssistantVoiceArchiver(FrameProcessor):
         if awaiting is not None:
             awaiting[0].chunks.clear()
             cancelled = cancelled or awaiting[0].execution
+        if self._playout is not None and self._playout.execution_id == execution_id:
+            await self._finish_playout(completed=False)
+        self._deferred_playout_ends.pop(execution_id, None)
         if (
             execution_id in self._pending_transcripts
             and execution_id not in self._flush_tasks
@@ -24324,8 +24496,8 @@ async def run_bot(
         dispatch_done: threading.Event,
         stored: threading.Event,
         client_turn_id: str | None = None,
-    ) -> int:
-        """Persist one typed turn, materializing a fresh session if needed; its id."""
+    ) -> tuple[int, bool]:
+        """Persist one typed turn, materializing a fresh session if needed; `(id, inserted)`."""
         nonlocal session_has_user_turn, pending_typed_dispatches
         stored_cid = (
             client_turn_id
@@ -24338,7 +24510,7 @@ async def run_bot(
             _ensure_session_for_user_turn()
             session_has_user_turn = True
             try:
-                stored_turn_id = store.add_turn(
+                write_result = store.add_turn_once(
                     session_id,
                     "user",
                     TEXT,
@@ -24349,16 +24521,22 @@ async def run_bot(
             except Exception:
                 _persisted("turn", "error")
                 raise
-            pending_typed_dispatches = {
-                row_id: done for row_id, done in pending_typed_dispatches.items() if not done.is_set()
-            }
-            pending_typed_dispatches[stored_turn_id] = dispatch_done
-            stored.set()
-            # Cancelling the waiter does not stop an SQLite write already running.
-            if dispatch_done.is_set():
-                pipeline_loop.call_soon_threadsafe(_wake_reconnect_continuation)
-        _persisted("turn", "success", len(text.encode("utf-8")))
-        return stored_turn_id
+            stored_turn_id = write_result.turn_id
+            if write_result.inserted:
+                pending_typed_dispatches = {
+                    row_id: done
+                    for row_id, done in pending_typed_dispatches.items()
+                    if not done.is_set()
+                }
+                pending_typed_dispatches[stored_turn_id] = dispatch_done
+                stored.set()
+                # Cancelling the waiter does not stop an SQLite write already running.
+                if dispatch_done.is_set():
+                    pipeline_loop.call_soon_threadsafe(_wake_reconnect_continuation)
+        if write_result.inserted:
+            peer_admission.note_use(webrtc_connection.pc_id)
+            _persisted("turn", "success", len(text.encode("utf-8")))
+        return stored_turn_id, write_result.inserted
 
     def _confirm_persisted_turn(
         client_turn_id: str | None, claim_token: str | None = None
@@ -27167,6 +27345,7 @@ async def run_bot(
     worker = _FencedPipelineWorker(
         pipeline,
         rtvi_observer_params=RTVIObserverParams(bot_llm_enabled=False),
+        idle_timeout_secs=None,
         params=PipelineParams(
             enable_metrics=True,
             enable_usage_metrics=any(
@@ -27184,6 +27363,39 @@ async def run_bot(
             on_provider_denied=_voice_provider_denied,
         ),
     )
+
+    last_peer_activity_at = time.monotonic()
+    last_speaking_note_use_at = 0.0
+    last_speaking_sample_offsets: dict[str, int] = {}
+    _NOTE_USE_MIN_INTERVAL_S = 30.0
+    _note_use_tasks: set[asyncio.Task[None]] = set()
+
+    def _note_peer_activity() -> None:
+        nonlocal last_peer_activity_at
+        last_peer_activity_at = time.monotonic()
+
+    def _schedule_throttled_note_use() -> None:
+        nonlocal last_speaking_note_use_at
+        now = time.monotonic()
+        if now - last_speaking_note_use_at < _NOTE_USE_MIN_INTERVAL_S:
+            return
+        last_speaking_note_use_at = now
+        task = asyncio.create_task(
+            run_in_thread(
+                WorkloadClass.REALTIME, peer_admission.note_use, webrtc_connection.pc_id
+            ),
+            name=f"therapy-note-use-{session_id[:8]}",
+        )
+        _note_use_tasks.add(task)
+        task.add_done_callback(_note_use_tasks.discard)
+
+    def _voice_idle_timeout_s() -> float:
+        raw = os.getenv("THERAPY_VOICE_IDLE_TIMEOUT_S", "1200").strip()
+        try:
+            value = float(raw)
+        except ValueError:
+            return 1200.0
+        return value if math.isfinite(value) and value > 0 else 0.0
 
     # One held-turn buffer per connection: audio_turn chunks accumulate here and
     # replay into the pipeline whole when the turn ends.
@@ -28416,7 +28628,7 @@ async def run_bot(
             await _hold_on_the_way("hold_before_decode", (intake.client_turn_id,))
             recovered = HeldTurnBuffer()
             recovered.begin(intake.sample_rate, 0)
-            recovered.add_chunk(intake.pcm, 1)
+            recovered.add_chunk(intake.pcm, 1, enforce_limit=False)
             recovered.note_end_seq(2)
             if (recording := intake.emotion_recording()) is not None:
                 for claim, previous in emotion_recordings.copy().items():
@@ -28920,6 +29132,8 @@ async def run_bot(
         # A call whose sign-in is locked finishes what it was saying or
         # answering and takes nothing new: no turn, no replay, no typed text.
         kind = message.get("type")
+        if kind in {"client_ready", "user_text", "audio_turn", "retry_reply"}:
+            _note_peer_activity()
         admission = peer_admission.current()
         if (
             admission is not None
@@ -29045,14 +29259,47 @@ async def run_bot(
             ):
                 _count_app_message("user_speaking", "rejected")
                 return
+            raw_sample_offset = message.get("sample_offset")
+            sample_offset = (
+                raw_sample_offset
+                if isinstance(raw_sample_offset, int)
+                and not isinstance(raw_sample_offset, bool)
+                and raw_sample_offset >= 0
+                else None
+            )
             if message.get("active") is False and message.get("reason") == "sending":
                 renewed = user_floor.sending(speaking_turn, speaking_seq)
+                if renewed:
+                    _note_peer_activity()
                 _count_app_message("user_speaking", "accepted" if renewed else "duplicate")
                 return
             if message.get("active") is True:
                 taken = user_floor.acquire(
-                    speaking_turn, speaking_seq, manual=message.get("capture_mode") == "manual",
+                    speaking_turn,
+                    speaking_seq,
+                    manual=message.get("capture_mode") == "manual",
+                    sample_offset=sample_offset,
                 )
+                if taken:
+                    prev_offset = last_speaking_sample_offsets.get(speaking_turn)
+                    advancing = (
+                        message.get("reason") == "onset"
+                        or (
+                            sample_offset is not None
+                            and (prev_offset is None or sample_offset > prev_offset)
+                        )
+                    )
+                    if sample_offset is not None:
+                        last_speaking_sample_offsets[speaking_turn] = max(
+                            sample_offset, prev_offset or 0
+                        )
+                        if len(last_speaking_sample_offsets) > 32:
+                            last_speaking_sample_offsets.pop(
+                                next(iter(last_speaking_sample_offsets))
+                            )
+                    if advancing:
+                        _note_peer_activity()
+                        _schedule_throttled_note_use()
                 if taken and user_floor.manual and floor_hold.held is not None:
                     _held_for_the_floor(floor_hold.held.generation)
                 # An opening still being reserved is called off, never voiced over them.
@@ -30028,7 +30275,7 @@ async def run_bot(
             else f"webrtc-text:{uuid.uuid4().hex}"
         )
         try:
-            typed_turn_id = await run_in_thread(
+            typed_turn_id, typed_inserted = await run_in_thread(
                 WorkloadClass.REALTIME,
                 record_user_text,
                 text,
@@ -30037,6 +30284,9 @@ async def run_bot(
                 typed_row_stored,
                 typed_client_turn_id,
             )
+            if not typed_inserted:
+                _count_app_message("text", "duplicate")
+                return
             accepted_at = time.monotonic()
             # Echo through presence_relay so PresenceRelay witnesses the typed
             # turn ("thinking" -> "listening") without head-of-line blocking on STT.
@@ -30409,6 +30659,53 @@ async def run_bot(
     runner = WorkerRunner(handle_sigint=False)
     runner_task: asyncio.Task[None] | None = None
     intake_scheduler_task: asyncio.Task[None] | None = None
+    idle_watcher_task: asyncio.Task[None] | None = None
+
+    def _peer_has_active_work() -> bool:
+        return bool(
+            user_floor.holds
+            or claimed_recordings
+            or dispatching_turns
+            or foreground_reply_finalizer.reply_in_flight
+            or held_typed_entries
+            or held_typed_dispatch_tasks
+            or assistant_voice_archiver.answer_pending
+            or assistant_voice_archiver.on_air_execution is not None
+        )
+
+    async def _watch_peer_idle() -> None:
+        timeout_s = _voice_idle_timeout_s()
+        if timeout_s <= 0 or recovering:
+            return
+        poll_s = min(15.0, max(0.25, timeout_s / 4.0))
+        while not pipeline_tearing_down:
+            await asyncio.sleep(poll_s)
+            if pipeline_tearing_down or _is_departing():
+                return
+            if _peer_has_active_work():
+                _note_peer_activity()
+                continue
+            if time.monotonic() - last_peer_activity_at < timeout_s:
+                continue
+            emit_event(
+                "voice.idle_disconnect",
+                component="voice",
+                operation="idle_timeout",
+                outcome="disconnected",
+                pc_id=webrtc_connection.pc_id,
+                session_id=session_id,
+            )
+            with suppress(Exception):
+                await _queue_display(
+                    OutputTransportMessageUrgentFrame(
+                        message={"type": "idle_disconnect", "reason": "idle_timeout"}
+                    )
+                )
+            with suppress(Exception):
+                await asyncio.sleep(0.05)
+                await webrtc_connection.disconnect()
+            return
+
     try:
         _register_voice_intake_scheduler(session_id, owner, intake_scheduler_wakeup)
         await runner.add_workers(worker)
@@ -30428,11 +30725,24 @@ async def run_bot(
         )
         intake_scheduler_task.add_done_callback(_intake_scheduler_ended)
         intake_scheduler_wakeup.set()
+        if not recovering and _voice_idle_timeout_s() > 0:
+            idle_watcher_task = asyncio.create_task(
+                _watch_peer_idle(), name=f"therapy-peer-idle-{session_id[:8]}"
+            )
         runner_task = asyncio.create_task(
             runner.run(), name=f"therapy-pipeline-runner-{session_id[:8]}"
         )
         await asyncio.shield(runner_task)
     finally:
+        if idle_watcher_task is not None and not idle_watcher_task.done():
+            idle_watcher_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await idle_watcher_task
+        for note_task in list(_note_use_tasks):
+            if not note_task.done():
+                note_task.cancel()
+        if _note_use_tasks:
+            await asyncio.gather(*list(_note_use_tasks), return_exceptions=True)
         try:
             if runner_task is not None and not runner_task.done():
                 # The runner's setup starts workers before it handles cancellation.

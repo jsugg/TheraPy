@@ -285,6 +285,21 @@ HTTP_ROUTE_MANIFEST: list[RoutePolicy] = [
         "POST", "/api/sessions/{session_id}/voice-turns/{turn_id}", "deliver_voice_turn"
     ),
     RoutePolicy(
+        "POST",
+        "/api/sessions/{session_id}/voice-segments/{group_id}/finalize",
+        "finalize_voice_segments",
+    ),
+    RoutePolicy(
+        "POST",
+        "/api/sessions/{session_id}/voice-segments/{group_id}/{segment_index}",
+        "stage_voice_segment",
+    ),
+    RoutePolicy(
+        "DELETE",
+        "/api/sessions/{session_id}/voice-segments/{group_id}",
+        "discard_voice_segments",
+    ),
+    RoutePolicy(
         "DELETE", "/api/sessions/{session_id}", "delete_session", mutation_audit=True
     ),
     RoutePolicy("GET", "/api/graph", "graph"),
