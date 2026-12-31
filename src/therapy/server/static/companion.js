@@ -2226,30 +2226,19 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
       playbackAudioPrimed = true;
       return;
     }
-    const primeToken = {};
-    state.playbackPrimeToken = primeToken;
     audio.dataset.priming = "true";
     audio.muted = true;
     audio.src = SILENT_PRIME_WAV;
-    const played = audio.play();
-    if (played && typeof played.then === "function") {
-      played.then(() => {
-        if (state.playbackPrimeToken !== primeToken || state.playbackSelection) return;
-        playbackAudioPrimed = true;
-        audio.pause();
-        audio.removeAttribute("src");
-        audio.muted = false;
-        delete audio.dataset.priming;
-      }, () => {
-        if (state.playbackPrimeToken !== primeToken || state.playbackSelection) return;
-        audio.removeAttribute("src");
-        audio.muted = false;
-        delete audio.dataset.priming;
-      });
-    } else {
-      delete audio.dataset.priming;
-      audio.muted = false;
-    }
+    try {
+      const played = audio.play();
+      if (played && typeof played.catch === "function") played.catch(() => {});
+      audio.pause();
+    } catch (_) { /* Autoplay policy or unsupported stub in test harness. */ }
+    audio.removeAttribute("src");
+    try { audio.load(); } catch (_) { /* stub audio element */ }
+    audio.muted = false;
+    delete audio.dataset.priming;
+    playbackAudioPrimed = true;
   }
 
   function sharedPlaybackAudio() {

@@ -1425,10 +1425,22 @@
     if (!visible) {
       lastBackgroundActivityAt = 0;
       cancelReturningReport();
+      cancelBackgroundActivityReport();
       stopHeartbeat();
       if (pendingDiscard) closeSheet();
       obscure();
-      api("POST", "/api/auth/presence", { visible: false, tab: TAB, seq }, { keepalive: true }).catch(() => {});
+      const epoch = lockEpoch;
+      api("POST", "/api/auth/presence", { visible: false, tab: TAB, seq }, { keepalive: true })
+        .then(async (response) => {
+          if (accountTransition || epoch !== lockEpoch) return;
+          if (response.status === 401) return signIn();
+          if (response.ok) {
+            const body = await response.json();
+            if (accountTransition || epoch !== lockEpoch) return;
+            if (body.locked) lockedByServer();
+          }
+        })
+        .catch(() => {});
       return;
     }
     let controller = null;

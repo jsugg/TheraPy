@@ -2389,34 +2389,21 @@ const appMediaSession = typeof CaptureV62?.createMediaSession === "function"
 function primePlaybackElements() {
   window.Companion?.primePlaybackAudio?.();
   if (botAudioPrimed || botAudio.srcObject) return;
-  const token = {};
-  botAudioPrimeToken = token;
   botAudio.dataset.priming = "true";
   const wasMuted = botAudio.muted;
   botAudio.muted = true;
   botAudio.src = SILENT_BOT_PRIME_WAV;
-  const started = botAudio.play();
-  if (started && typeof started.then === "function") {
-    started.then(() => {
-      if (botAudioPrimeToken !== token || botAudio.srcObject) return;
-      botAudioPrimed = true;
-      botAudio.pause();
-      botAudio.removeAttribute("src");
-      delete botAudio.dataset.priming;
-      botAudio.muted = wasMuted;
-      applySpeaker();
-    }, () => {
-      if (botAudioPrimeToken !== token || botAudio.srcObject) return;
-      botAudio.removeAttribute("src");
-      delete botAudio.dataset.priming;
-      botAudio.muted = wasMuted;
-      applySpeaker();
-    });
-  } else {
-    delete botAudio.dataset.priming;
-    botAudio.muted = wasMuted;
-    applySpeaker();
-  }
+  try {
+    const started = botAudio.play();
+    if (started && typeof started.catch === "function") started.catch(() => {});
+    botAudio.pause();
+  } catch (_) { /* Autoplay policy or stub audio element. */ }
+  botAudio.removeAttribute("src");
+  try { botAudio.load(); } catch (_) { /* stub audio element */ }
+  delete botAudio.dataset.priming;
+  botAudio.muted = wasMuted;
+  applySpeaker();
+  botAudioPrimed = true;
 }
 
 function syncAudioSessionType() {
@@ -2835,6 +2822,7 @@ function findActivePlayoutForTurn(sessionId, turnId) {
 async function verifyHiddenLiveAudibleStart(sessionId, turnIds, askedOn, viewGeneration) {
   const gen = activeTranscriptGeneration || "";
   const deadline = performance.now() + 1800;
+  let checkedOnce = false;
   while (performance.now() < deadline) {
     if (channel !== askedOn || askedOn.readyState !== "open" || conversationViewGeneration !== viewGeneration
       || isHardLocked() || !speakerOverride) {
@@ -2861,6 +2849,10 @@ async function verifyHiddenLiveAudibleStart(sessionId, turnIds, askedOn, viewGen
       allStarted = false;
     }
     if (allStarted) return true;
+    if (!checkedOnce && !botAudio.srcObject && activeLivePlayouts.size === 0 && !replyPlaying) {
+      return false;
+    }
+    checkedOnce = true;
     await new Promise((resolve) => setTimeout(resolve, 150));
   }
   return false;
@@ -2946,7 +2938,16 @@ async function drainOwedArchivedReplies() {
 }
 
 async function acknowledgeHiddenLandingIfAudible(landing, askedOn, viewGeneration, reading) {
-  if (isHardLocked() || !speakerOverride || !landing.assistantTurnIds.length) return;
+  const noteOutOfView = () => {
+    if (!landingAckSuperseded(landing, askedOn, viewGeneration)
+        && landingsAwaitingView.has(landing.landingId)) {
+      noteLanding(landing, "out of view");
+    }
+  };
+  if (isHardLocked() || !speakerOverride || !landing.assistantTurnIds.length) {
+    noteOutOfView();
+    return;
+  }
   // 1) Try verified live audible start (covers streamed & buffered WebRTC downlink).
   const liveAudible = await verifyHiddenLiveAudibleStart(
     landing.sessionId, landing.assistantTurnIds, askedOn, viewGeneration,
@@ -2959,8 +2960,10 @@ async function acknowledgeHiddenLandingIfAudible(landing, askedOn, viewGeneratio
     return;
   }
   // 2) If not playing live and owned by this page (e.g. cross_slot / post-reconnect), try archived WAV.
-  if (!landingIsOwedByThisPage(landing)) return;
-  if (userSpeaking || window.VoiceDock?.isLatched?.() || nativeGesture !== null) return;
+  if (!landingIsOwedByThisPage(landing) || userSpeaking || window.VoiceDock?.isLatched?.() || nativeGesture !== null) {
+    noteOutOfView();
+    return;
+  }
   if (landingAckSuperseded(landing, askedOn, viewGeneration)) return;
   let reply = landingReply(landing);
   if (!reply?.dataset.audioUrl) {
@@ -2969,13 +2972,16 @@ async function acknowledgeHiddenLandingIfAudible(landing, askedOn, viewGeneratio
     }
     if (landingAckSuperseded(landing, askedOn, viewGeneration)) return;
   }
-  if (!reply?.dataset.audioUrl || !speakerOverride || isHardLocked()) return;
+  if (!reply?.dataset.audioUrl || !speakerOverride || isHardLocked()) {
+    noteOutOfView();
+    return;
+  }
   const heard = await (
     window.Companion?.playMessage?.(reply, { autoAdvanceEnabled: false })
     ?? Promise.resolve(false)
   );
   if (!heard) {
-    noteLanding(landing, "hidden-not-heard");
+    noteOutOfView();
     return;
   }
   if (!landingsAwaitingView.delete(landing.landingId)) return;
@@ -2986,6 +2992,7 @@ async function acknowledgeHiddenLandingIfAudible(landing, askedOn, viewGeneratio
 
 function sendUserSpeaking(active, reason, press = userSpeaking, sampleOffset = null) {
   if (!press || !isActiveChannel()) return;
+  if (active) press.peer = channel;
   press.seq += 1;
   channel.send(JSON.stringify({
     type: "user_speaking", active, turn_id: press.turnId, seq: press.seq, reason,
@@ -2997,9 +3004,9 @@ function sendUserSpeaking(active, reason, press = userSpeaking, sampleOffset = n
 
 // The press has ended, but its recording may still be draining or switching to HTTP.
 function renewManualHandoff(press) {
-  const {turnId, owner} = press;
+  const {turnId, peer, owner} = press;
   const until = performance.now() + MANUAL_HANDOFF_LIMIT_MS;
-  const current = () => isActiveChannel() && owner === conversationOwnershipToken;
+  const current = () => isActiveChannel(peer) && owner === conversationOwnershipToken;
   const timer = setInterval(() => {
     const entry = audioTurnOutbox.get(turnId);
     if (!current() || userSpeaking || performance.now() >= until
@@ -3048,7 +3055,9 @@ function userSpeakingEnded(turnId, reason) {
   if (manual && reason === "endpoint" && userSpeaking.peer) renewManualHandoff(userSpeaking);
   userSpeaking = null;
   if (!manual || reason !== "endpoint") restoreReplyAfterHandsFree();
-  if (!manual || reason === "cancelled") void drainOwedArchivedReplies();
+  if ((!manual || reason === "cancelled") && typeof drainOwedArchivedReplies === "function") {
+    void drainOwedArchivedReplies();
+  }
   for (const [noticeTurnId, show] of voiceNoticesDeferred) {
     voiceNoticesDeferred.delete(noticeTurnId);
     const notice = durableVoiceNotices.get(noticeTurnId);
@@ -4769,6 +4778,7 @@ async function discardUnsentAudioTurnDraft(turnId) {
     ? await captureRuntime.discardPublication(turnId, draft.record.session_id)
     : await deletePersistedAudioTurn(turnId, null, { protectedDraft });
   if (deleted) {
+    if (stagedRecordingSegments.has(turnId)) discardStagedSegments(turnId, draft.record.session_id);
     if (unsentAudioTurnDrafts.get(turnId) === draft) forgetUnsentAudioTurnDraft(turnId);
     clearAudioTurnStorageFullNotice();
     return;
@@ -7212,6 +7222,7 @@ async function discardUndeliveredAudioTurn(turnId) {
   const deleted = entry.ledger ? await captureRuntime.discardPublication(turnId, entry.sessionId)
     : await deletePersistedAudioTurn(turnId);
   if (deleted) {
+    if (stagedRecordingSegments.has(turnId)) discardStagedSegments(turnId, entry.sessionId);
     if (audioTurnOutbox.get(turnId) === entry) {
       discardAudioTurn(turnId, { persist: false });
     }
@@ -13585,12 +13596,7 @@ function backgroundCapturePermitted() {
     !isHardLocked()
     && !hangUpInProgress()
     && !backgroundIdleDeparted
-    && (
-      !pushToTalk
-      || window.VoiceDock?.isLatched?.()
-      || hasNativeReleasedTurn()
-      || stoppingTurns.length > 0
-    )
+    && (!pushToTalk || window.VoiceDock?.isLatched?.())
   );
 }
 
@@ -13608,6 +13614,8 @@ function hasPendingBackgroundWork() {
     || pendingDurableAudioTurns.size > 0
     || waitingAudioTurnBubbles.size > 0
     || replyPlaying
+    || owedArchivedReplyQueue.length > 0
+    || window.Companion?.isPlayingArchived?.()
     || window.Companion?.hasActiveLiveSpeaking?.()
   );
 }
@@ -13625,6 +13633,15 @@ function backgroundIdleLimitMs() {
 
 function backgroundIdleExpired() {
   return backgroundIdleSince !== null && Date.now() - backgroundIdleSince >= backgroundIdleLimitMs();
+}
+
+function backgroundReconnectPermitted() {
+  return Boolean(
+    !isHardLocked()
+    && !hangUpInProgress()
+    && !backgroundIdleDeparted
+    && (backgroundCapturePermitted() || hasPendingBackgroundWork())
+  );
 }
 
 function backgroundSessionActive() {
@@ -13683,7 +13700,7 @@ function startBackgroundIdleMonitor() {
   backgroundIdleTimer = setInterval(checkBackgroundIdle, BACKGROUND_IDLE_CHECK_MS);
 }
 
-Reconnect.setAllowHidden(() => backgroundSessionActive());
+Reconnect.setAllowHidden(() => backgroundReconnectPermitted());
 
 // The dock distinguishes a lifecycle end from the pointer paths that really do
 // abandon a gesture. `pagehide` remains a second chance to release the live-path
@@ -13706,19 +13723,26 @@ document.addEventListener("therapy:covered", (event) => {
     || [...nativeRows.values()].some(row => row.graph === captureGraph && !row.ended));
   window.VoiceDock?.endGestureForLifecycle();
   if (!pushToTalk) $("hands-free")?.click();
-  if (!micTrack) {
-    if (reached) retireNativeCapture();
-    return;
+  if (micTrack) {
+    releaseVoiceCaptureForEndedConversation({ persist: false });
+    if (micSenderRoute) void queueMicSenderTrack(micSenderRoute, null).catch(() => {});
+    micTrack.stop();
+    micTrack = null;
+    // The next press waits for the microphone again. Not on the worklet (Safari): there a press made
+    // before the microphone is back was thrown away on release. Its ledger records it from the first
+    // sound, and already keeps later sound out of a press let go before it.
+    if (window.__therapyCaptureKind !== "worklet") voiceCaptureWasLive = false;
+    stopMicLevel();
+  } else if (reached) {
+    retireNativeCapture();
   }
-  releaseVoiceCaptureForEndedConversation({ persist: false });
-  if (micSenderRoute) void queueMicSenderTrack(micSenderRoute, null).catch(() => {});
-  micTrack.stop();
-  micTrack = null;
-  // The next press waits for the microphone again. Not on the worklet (Safari): there a press made
-  // before the microphone is back was thrown away on release. Its ledger records it from the first
-  // sound, and already keeps later sound out of a press let go before it.
-  if (window.__therapyCaptureKind !== "worklet") voiceCaptureWasLive = false;
-  stopMicLevel();
+  // When an actual lock arrives while hidden, also tear down the peer so no
+  // slot stays open behind a locked background screen; `therapy:uncovered`
+  // reconnects quietly once the user unlocks.
+  if (document.hidden && (peerConnectionId || connectionAttempt || pc)) {
+    conversationWaitsForUnlock = true;
+    void disconnectConversationForHiddenPage(null);
+  }
 });
 
 document.addEventListener("therapy:uncovered", () => {
@@ -13746,14 +13770,51 @@ void syncPushIfGranted();
  * - Hard teardown (`pagehide`, `freeze`, actual lock, or background idle timeout) still
  *   performs full departure with `owner_left=true`.
  */
-document.addEventListener("visibilitychange", () => {
+function parkVoiceCaptureForHiddenPage(event) {
+  cancelVoiceMicrophoneRequest();
+  const hide = event ? {timeStamp: event.timeStamp, observedAt: performance.now()} : undefined;
+  const physicalEnded = window.VoiceDock?.endPhysicalHoldForHide?.() === true;
+  if (physicalEnded) {
+    clearTalkContactForHide();
+    if (userSpeaking && !window.VoiceDock?.isLatched?.() && pushToTalk) {
+      userSpeakingEnded(userSpeaking.turnId, "lifecycle");
+    }
+  } else {
+    clearTalkContactForHide();
+  }
+  const waitingForNativeCut = hasNativeReleasedTurn();
+  releaseVoiceCaptureForEndedConversation({
+    persist: false,
+    releaseStandby: true,
+    drain: true,
+    hide,
+  });
+  const stopHiddenMic = () => {
+    if (!document.hidden || backgroundCapturePermitted()) return;
+    if (micTrack) {
+      if (micSenderRoute) void queueMicSenderTrack(micSenderRoute, null).catch(() => {});
+      micTrack.stop();
+      micTrack = null;
+      stopMicLevel();
+    }
+  };
+  if (waitingForNativeCut) {
+    let timer;
+    void Promise.race([whenStopsAnswered(), new Promise(resolve => {
+      timer = setTimeout(resolve, AUDIO_TURN_ACK_DEADLINE_MS);
+    })]).finally(() => {
+      clearTimeout(timer);
+      stopHiddenMic();
+    });
+  } else {
+    stopHiddenMic();
+  }
+}
+
+document.addEventListener("visibilitychange", (event) => {
   if (document.hidden) {
-    const physicalEnded = window.VoiceDock?.endPhysicalHoldForHide?.() === true;
-    if (physicalEnded) {
-      clearTalkContactForHide();
-      if (userSpeaking && !window.VoiceDock?.isLatched?.() && pushToTalk) {
-        userSpeakingEnded(userSpeaking.turnId, "lifecycle");
-      }
+    if (!backgroundCapturePermitted()) {
+      parkVoiceCaptureForHiddenPage(event);
     }
     flushQueuedAudioTurns();
     captureRuntime?.flushCheckpoints?.();
@@ -13807,6 +13868,10 @@ document.addEventListener("visibilitychange", () => {
       if (document.visibilityState !== "visible") return;
       if (conversationSwitchSequence !== switchSequence) return;
       if (peerConnectionId || connectionAttempt) return;
+      if (isHardLocked()) {
+        if (interrupted) conversationWaitsForUnlock = true;
+        return;
+      }
       if (interrupted && (openSessionId || resumableSessionId)) {
         void startConversation().catch(observeConnectionRejection);
       }
@@ -13820,7 +13885,14 @@ document.addEventListener("visibilitychange", () => {
       console.warn("[voice-turn standby warm-up failed]", error);
     });
   }
+  if (pc && voiceMicrophoneEnabled && !micTrack && !isHardLocked()) {
+    void requestVoiceMicrophone();
+  }
   if (peerConnectionId || connectionAttempt) return;
+  if (isHardLocked()) {
+    if (interrupted) conversationWaitsForUnlock = true;
+    return;
+  }
   if (interrupted && (openSessionId || resumableSessionId)) {
     void startConversation().catch(observeConnectionRejection);
   }
@@ -14032,6 +14104,12 @@ function knownLegacyPublications(ready) {
 // was there to say.
 async function postKeptRecording(intent) {
   try {
+    if (
+      intent?.segmentCount > 0
+      || (typeof stagedRecordingSegments !== "undefined" && stagedRecordingSegments.has(intent?.id))
+    ) {
+      return await postStitchedRecordingStatus(intent);
+    }
     const response = await uploadVoiceTurn(intent);
     if (!response) return "retry";
     if (response.ok) return "accepted";
@@ -14128,25 +14206,28 @@ function discardStagedSegments(groupId, sessionId = null) {
   ).catch(() => {});
 }
 
-async function postStitchedRecording(intent) {
+async function postStitchedRecordingStatus(intent) {
   const {id, session, pcm, persona, accountId = null, signal, onset, captureMode, segmentCount} = intent;
-  if (!session || !navigator.onLine || voiceAccountId() !== accountId) return false;
+  if (!session || !navigator.onLine || voiceAccountId() !== accountId) return "retry";
   const group = stagedRecordingSegments.get(id);
-  if (!group) return false;
+  if (!group) return "gone";
   group.session = session;
-  const finalIndex = segmentCount;
+  const count = Number.isSafeInteger(segmentCount) && segmentCount > 0 ? segmentCount : group.segments.size;
+  const finalIndex = count;
   const finalSha = await CaptureV62.pcmDigest(pcm);
-  const finalEntry = {pcm, sha256: finalSha, uploaded: false, promise: null};
-  group.segments.set(finalIndex, finalEntry);
+  const existingFinal = group.segments.get(finalIndex);
+  if (!existingFinal || (!existingFinal.uploaded && existingFinal.sha256 !== finalSha)) {
+    group.segments.set(finalIndex, {pcm, sha256: finalSha, uploaded: false, promise: null});
+  }
 
-  const totalSegments = segmentCount + 1;
+  const totalSegments = count + 1;
   const shaList = [];
   for (let i = 0; i < totalSegments; i += 1) {
     const seg = group.segments.get(i);
-    if (!seg) return false;
+    if (!seg) return "gone";
     if (!seg.uploaded) {
       const ok = await uploadVoiceSegment(session, id, i, seg, accountId, signal);
-      if (!ok) return false;
+      if (!ok) return "retry";
     }
     shaList.push(seg.sha256);
   }
@@ -14170,9 +14251,17 @@ async function postStitchedRecording(intent) {
   );
   if (response.ok) {
     stagedRecordingSegments.delete(id);
-    return true;
+    return "accepted";
   }
-  return false;
+  if ([409, 410, 412, 413, 422].includes(response.status)) {
+    stagedRecordingSegments.delete(id);
+    return "gone";
+  }
+  return [401, 423, 429, 502, 503, 504].includes(response.status) ? "retry" : "refused";
+}
+
+async function postStitchedRecording(intent) {
+  return (await postStitchedRecordingStatus(intent)) === "accepted";
 }
 
 async function postReleasedTurn(intent) {

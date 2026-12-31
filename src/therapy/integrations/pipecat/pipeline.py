@@ -24496,33 +24496,46 @@ async def run_bot(
         dispatch_done: threading.Event,
         stored: threading.Event,
         client_turn_id: str | None = None,
+        *,
+        dedupe: bool = True,
     ) -> tuple[int, bool]:
         """Persist one typed turn, materializing a fresh session if needed; `(id, inserted)`."""
         nonlocal session_has_user_turn, pending_typed_dispatches
-        stored_cid = (
-            client_turn_id
-            if isinstance(client_turn_id, str)
+        has_client_id = (
+            isinstance(client_turn_id, str)
             and client_turn_id.startswith("webrtc-text:")
             and len(client_turn_id) <= 128
-            else f"webrtc-text:{uuid.uuid4().hex}"
         )
+        stored_cid = client_turn_id if has_client_id else f"webrtc-text:{uuid.uuid4().hex}"
         with session_write_lock:
             _ensure_session_for_user_turn()
             session_has_user_turn = True
             try:
-                write_result = store.add_turn_once(
-                    session_id,
-                    "user",
-                    TEXT,
-                    language,
-                    text,
-                    client_turn_id=stored_cid,
-                )
+                if dedupe and has_client_id:
+                    write_result = store.add_turn_once(
+                        session_id,
+                        "user",
+                        TEXT,
+                        language,
+                        text,
+                        client_turn_id=stored_cid,
+                    )
+                    stored_turn_id = write_result.turn_id
+                    inserted = write_result.inserted
+                else:
+                    stored_turn_id = store.add_turn(
+                        session_id,
+                        "user",
+                        TEXT,
+                        language,
+                        text,
+                        client_turn_id=stored_cid,
+                    )
+                    inserted = True
             except Exception:
                 _persisted("turn", "error")
                 raise
-            stored_turn_id = write_result.turn_id
-            if write_result.inserted:
+            if inserted:
                 pending_typed_dispatches = {
                     row_id: done
                     for row_id, done in pending_typed_dispatches.items()
@@ -24533,10 +24546,10 @@ async def run_bot(
                 # Cancelling the waiter does not stop an SQLite write already running.
                 if dispatch_done.is_set():
                     pipeline_loop.call_soon_threadsafe(_wake_reconnect_continuation)
-        if write_result.inserted:
+        if inserted:
             peer_admission.note_use(webrtc_connection.pc_id)
             _persisted("turn", "success", len(text.encode("utf-8")))
-        return stored_turn_id, write_result.inserted
+        return stored_turn_id, inserted
 
     def _confirm_persisted_turn(
         client_turn_id: str | None, claim_token: str | None = None
@@ -30267,22 +30280,27 @@ async def run_bot(
                     _release_batch_entries(owned_batch)
 
         raw_client_turn_id = message.get("client_turn_id")
-        typed_client_turn_id = (
-            raw_client_turn_id
-            if isinstance(raw_client_turn_id, str)
+        if (
+            isinstance(raw_client_turn_id, str)
             and raw_client_turn_id.startswith("webrtc-text:")
             and len(raw_client_turn_id) <= 128
-            else f"webrtc-text:{uuid.uuid4().hex}"
-        )
+        ):
+            client_supplied_id = True
+            typed_client_turn_id = raw_client_turn_id
+        else:
+            client_supplied_id = False
+            typed_client_turn_id = f"webrtc-text:{uuid.uuid4().hex}"
         try:
             typed_turn_id, typed_inserted = await run_in_thread(
                 WorkloadClass.REALTIME,
-                record_user_text,
-                text,
-                label,
-                typed_dispatch_done,
-                typed_row_stored,
-                typed_client_turn_id,
+                lambda: record_user_text(
+                    text,
+                    label,
+                    typed_dispatch_done,
+                    typed_row_stored,
+                    typed_client_turn_id,
+                    dedupe=client_supplied_id,
+                ),
             )
             if not typed_inserted:
                 _count_app_message("text", "duplicate")

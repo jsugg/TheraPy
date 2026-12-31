@@ -1,0 +1,477 @@
+"""DOM tests for background voice continuity, multi-segment click-to-talk, and automatic playback."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from typing import cast
+
+import pytest
+from playwright.sync_api import Route
+
+from tests.suites.dom.harness import CAPTURE_KIND_PARAMS, AppHarness, use_capture_kind
+from tests.suites.dom.voice_capture_observer import (
+    observe_native_capture,
+    wait_for_capture_progress,
+)
+
+pytestmark = pytest.mark.dom
+
+
+def _set_hidden(app: AppHarness, hidden: bool) -> None:
+    app.page.evaluate(
+        """(hidden) => {
+            Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+            Object.defineProperty(document, "visibilityState", {
+              configurable: true, get: () => (hidden ? "hidden" : "visible"),
+            });
+            document.dispatchEvent(new Event("visibilitychange"));
+        }""",
+        hidden,
+    )
+
+
+def _live_conversation(app: AppHarness) -> str:
+    session_id = "test-session"
+    app.start_conversation()
+    app.open_channel()
+    app.drive("connected")
+    observe_native_capture(app)
+    app.receive({
+        "type": "session",
+        "session_id": session_id,
+        "resumed": False,
+        "persona": "luna",
+        "turns": [],
+        "voice_intakes": [],
+        "owner_generation": "gen-1",
+        "capabilities": ["voice_turn_upload_v1", "voice_segment_upload_v1"],
+    })
+    app.page.wait_for_function("() => openSessionId === 'test-session'", timeout=6000)
+    return session_id
+
+
+@pytest.mark.parametrize("kind", CAPTURE_KIND_PARAMS)
+def test_latched_click_to_talk_keeps_recording_across_tab_hide_and_stitches_multiple_segments(
+    app: AppHarness, kind: str
+) -> None:
+    """Click-to-talk survives visibilitychange(hidden), rolls bounded segments, and finalizes on second click."""
+    app.page.add_init_script("window.__therapyManualSegmentSeconds = 0.25;")
+    if kind == "mstp":
+        app.reopen()
+    use_capture_kind(app, kind)
+
+    staged: dict[int, bytes] = {}
+    finalized: list[dict[str, object]] = []
+
+    def handle_segment(route: Route) -> None:
+        url = route.request.url
+        if url.endswith("/finalize"):
+            body = cast(dict[str, object], json.loads(route.request.post_data or "{}"))
+            finalized.append(body)
+            total = cast(int, body["total_segments"])
+            stitched = b"".join(staged[i] for i in range(total))
+            route.fulfill(
+                status=202,
+                content_type="application/json",
+                body=json.dumps({
+                    "status": "accepted",
+                    "session_id": "test-session",
+                    "turn_id": body["turn_id"],
+                    "sample_count": len(stitched) // 2,
+                    "sha256": hashlib.sha256(stitched).hexdigest(),
+                }),
+            )
+            return
+        match = re.search(r"/voice-segments/[^/]+/(\d+)$", url)
+        assert match is not None, f"unexpected segment URL {url}"
+        idx = int(match.group(1))
+        raw = route.request.post_data_buffer or b""
+        staged[idx] = raw
+        route.fulfill(
+            status=202,
+            content_type="application/json",
+            body=json.dumps({
+                "status": "staged",
+                "segment_index": idx,
+                "sha256": hashlib.sha256(raw).hexdigest(),
+                "bytes": len(raw),
+            }),
+        )
+
+    app.page.route("**/api/sessions/*/voice-segments/**", handle_segment)
+    _live_conversation(app)
+
+    mic = app.page.locator("#mic")
+    mic.click()
+    assert mic.get_attribute("aria-pressed") == "true"
+    assert app.page.evaluate("() => window.VoiceDock.isLatched()") is True
+    wait_for_capture_progress(app, nonzero=True)
+
+    # Switch to another tab/app while latched recording is running.
+    _set_hidden(app, True)
+    # Wait until at least 2 segments (0 and 1) roll over while hidden!
+    app.page.wait_for_function(
+        "() => window.VoiceDock.isLatched() && peerConnectionId !== null",
+        timeout=5000,
+    )
+    deadline_ms = 6000
+    waited = 0
+    while len(staged) < 2 and waited < deadline_ms:
+        app.page.wait_for_timeout(150)
+        waited += 150
+    assert len(staged) >= 2, f"expected >=2 rolled segments while hidden, got {sorted(staged)}"
+    assert app.page.evaluate("() => window.VoiceDock.isLatched()") is True
+    assert app.page.evaluate("() => peerConnectionId !== null") is True
+    assert finalized == [], "recording must not finalize before user clicks Stop"
+
+    # Return to tab and click button again to stop.
+    _set_hidden(app, False)
+    mic.click()
+    assert mic.get_attribute("aria-pressed") == "false"
+
+    waited = 0
+    while not finalized and waited < 8000:
+        app.page.wait_for_timeout(150)
+        waited += 150
+    assert len(finalized) == 1, "second click must finalize the stitched multi-segment recording"
+    req = finalized[0]
+    total = cast(int, req["total_segments"])
+    assert total >= 3
+    assert set(staged.keys()) == set(range(total))
+    shas = cast(list[str], req["segment_sha256s"])
+    for idx in range(total):
+        assert shas[idx] == hashlib.sha256(staged[idx]).hexdigest()
+    # Every segment is non-empty even-byte 16 kHz PCM; segments 0..total-2 are exact 0.25s = 4000 samples = 8000 bytes!
+    for idx in range(total - 1):
+        assert len(staged[idx]) == 4000 * 2
+
+
+def test_visual_only_cover_keeps_hands_free_and_playback_alive_until_actual_lock(
+    app: AppHarness,
+) -> None:
+    """Benign hide visual cover keeps hands-free mic alive, while real lock tears it down immediately."""
+    _live_conversation(app)
+    app.page.locator("#hands-free").click()
+    app.page.wait_for_function("() => micTrack?.readyState === 'live' && !pushToTalk", timeout=8000)
+
+    # Simulate account-gate visual-only cover on hide.
+    app.page.evaluate(
+        """() => {
+            document.documentElement.classList.add("therapy-covered", "therapy-visual-only");
+            document.dispatchEvent(new CustomEvent("therapy:covered", { detail: { visualOnly: true } }));
+        }"""
+    )
+    _set_hidden(app, True)
+    app.page.wait_for_timeout(300)
+    assert app.page.evaluate("() => micTrack?.readyState === 'live'") is True
+    assert app.page.evaluate("() => !pushToTalk") is True
+    assert app.page.evaluate("() => peerConnectionId !== null") is True
+    # Hidden visual cover still prevents false visible-transcript view acknowledgement.
+    assert app.page.evaluate("() => transcriptInView()") is False
+
+    # Actual lock while already visually covered must remove visual-only and tear down mic + hands-free.
+    app.page.evaluate(
+        """() => {
+            document.documentElement.classList.remove("therapy-visual-only");
+            document.dispatchEvent(new CustomEvent("therapy:covered", { detail: { visualOnly: false } }));
+        }"""
+    )
+    app.page.wait_for_function("() => micTrack === null && pushToTalk === true", timeout=4000)
+
+
+def test_idle_disconnect_from_server_does_not_reconnect_loop(app: AppHarness) -> None:
+    """Server idle_disconnect message cleanly disconnects without triggering background auto-reconnect."""
+    _live_conversation(app)
+    _set_hidden(app, True)
+    offers_before = len(app.offers)
+
+    app.receive({"type": "idle_disconnect", "reason": "idle_timeout"})
+    app.page.wait_for_function("() => peerConnectionId === null", timeout=4000)
+    app.page.wait_for_timeout(800)
+    assert len(app.offers) == offers_before, "idle_disconnect must not auto-reconnect while hidden"
+
+
+def test_pure_text_primes_playback_and_hidden_audible_start_controls_answer_shown(
+    app: AppHarness,
+) -> None:
+    """Submitting text primes both players; hidden audible start acks answer_shown while muted withholds ack."""
+    session_id = _live_conversation(app)
+    # Submit text via composer gesture.
+    app.page.locator("#text-toggle").click()
+    app.page.locator("#text").fill("Hello from background test")
+    app.page.locator("#send").click()
+
+    sent_texts = [m for m in app.sent() if m.get("type") == "user_text"]
+    assert len(sent_texts) == 1
+    cid = sent_texts[0]["client_turn_id"]
+    assert isinstance(cid, str)
+    assert cid.startswith("webrtc-text:")
+    assert app.page.evaluate("(id) => thisPageOwedClientTurnIds.has(id)", cid) is True
+
+    # Hide tab and verify muted botAudio does NOT send answer_shown (so PushLedger pushes!).
+    _set_hidden(app, True)
+    app.page.evaluate("() => { speakerOverride = false; applySpeaker(); }")
+    app.receive({
+        "type": "transcript",
+        "role": "assistant",
+        "id": 91,
+        "session_id": session_id,
+        "text": "Muted reply",
+        "language": "en",
+        "owner_generation": "gen-1",
+    })
+    app.receive({
+        "type": "answer_landed",
+        "landing_id": "land-muted",
+        "session_id": session_id,
+        "assistant_turn_ids": [91],
+        "client_turn_ids": [cid],
+    })
+    app.page.wait_for_timeout(400)
+    shown_ids = [m.get("landing_id") for m in app.sent() if m.get("type") == "answer_shown"]
+    assert "land-muted" not in shown_ids
+
+    # Now unmute with a live audible reply: answer_shown MUST be sent while hidden!
+    app.page.evaluate(
+        """() => {
+            speakerOverride = true;
+            applySpeaker();
+            // Simulate active audible downlink for turn 92 (verified via liveAudibleStarted).
+            liveAudibleStarted.add("test-session:gen-1:92");
+        }"""
+    )
+    app.receive({
+        "type": "transcript",
+        "role": "assistant",
+        "id": 92,
+        "session_id": session_id,
+        "text": "Audible hidden reply",
+        "language": "en",
+        "owner_generation": "gen-1",
+    })
+    app.receive({
+        "type": "answer_landed",
+        "landing_id": "land-audible",
+        "session_id": session_id,
+        "assistant_turn_ids": [92],
+        "client_turn_ids": [cid],
+    })
+    waited = 0
+    while "land-audible" not in [m.get("landing_id") for m in app.sent() if m.get("type") == "answer_shown"] and waited < 3000:
+        app.page.wait_for_timeout(100)
+        waited += 100
+    assert "land-audible" in [m.get("landing_id") for m in app.sent() if m.get("type") == "answer_shown"]
+
+
+def test_latched_multi_segment_cancel_discards_staged_segments(app: AppHarness) -> None:
+    """Cancelling a latched multi-segment recording sends DELETE for the staged group and never finalizes."""
+    app.page.add_init_script("window.__therapyManualSegmentSeconds = 0.25;")
+    app.reopen()
+
+    staged: list[int] = []
+    deleted_urls: list[str] = []
+    finalized: list[str] = []
+
+    def handle_segment(route: Route) -> None:
+        url = route.request.url
+        method = route.request.method.upper()
+        if method == "DELETE":
+            deleted_urls.append(url)
+            route.fulfill(status=204, body="")
+            return
+        if url.endswith("/finalize"):
+            finalized.append(url)
+            route.fulfill(status=202, content_type="application/json", body="{}")
+            return
+        match = re.search(r"/voice-segments/[^/]+/(\d+)$", url)
+        assert match is not None
+        idx = int(match.group(1))
+        staged.append(idx)
+        raw = route.request.post_data_buffer or b""
+        route.fulfill(
+            status=202,
+            content_type="application/json",
+            body=json.dumps({
+                "status": "staged",
+                "segment_index": idx,
+                "sha256": hashlib.sha256(raw).hexdigest(),
+                "bytes": len(raw),
+            }),
+        )
+
+    app.page.route("**/api/sessions/*/voice-segments/**", handle_segment)
+    _live_conversation(app)
+
+    app.page.locator("#mic").click()
+    wait_for_capture_progress(app, nonzero=True)
+    waited = 0
+    while len(staged) < 2 and waited < 6000:
+        app.page.wait_for_timeout(150)
+        waited += 150
+    assert len(staged) >= 2
+
+    # Switching to hands-free cancels the latched recording immediately.
+    app.page.locator("#hands-free").click()
+    waited = 0
+    while not deleted_urls and waited < 4000:
+        app.page.wait_for_timeout(100)
+        waited += 100
+    assert len(deleted_urls) == 1, "cancelled multi-segment turn must DELETE its staged group"
+    assert finalized == [], "cancelled multi-segment turn must never finalize"
+
+
+def test_physical_hold_on_hide_drafts_cleanly_and_unmutes_bot_audio(app: AppHarness) -> None:
+    """An unlatched physical press-and-hold drafts on hide, clears talk mute, and keeps peer alive."""
+    _live_conversation(app)
+    app.page.evaluate("() => { speakerOverride = true; applySpeaker(); }")
+    assert app.page.evaluate("() => botAudio.muted") is False
+
+    # Press and hold past HOLD_MS (200ms) without releasing.
+    app.page.evaluate(
+        """() => document.getElementById("mic").dispatchEvent(
+            new PointerEvent("pointerdown", {
+                pointerId: 1, isPrimary: true, button: 0, buttons: 1,
+                pointerType: "touch", clientY: 200, bubbles: true,
+            }),
+        )"""
+    )
+    app.page.wait_for_function("() => document.getElementById('mic').getAttribute('aria-pressed') === 'true'", timeout=4000)
+    assert app.page.evaluate("() => botAudio.muted") is True, "active hold mutes bot audio"
+    wait_for_capture_progress(app, nonzero=True)
+
+    # Tab hides mid-hold: physical hold must draft cleanly and restore botAudio.muted = false while keeping peer open.
+    _set_hidden(app, True)
+    app.page.wait_for_function("() => document.getElementById('mic').getAttribute('aria-pressed') === 'false'", timeout=4000)
+    assert app.page.evaluate("() => botAudio.muted") is False, "talkContact mute must clear when physical hold drafts on hide"
+    assert app.page.evaluate("() => peerConnectionId !== null") is True, "benign hide keeps WebRTC peer alive"
+
+
+def test_owed_archived_reply_autoplays_when_live_missed_and_skips_unowed_turns(app: AppHarness) -> None:
+    """Archived WAV fallback auto-plays an owed reply when live missed it, acks while hidden, and ignores un-owed turns."""
+    import io
+    import math
+    import struct
+    import wave
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(16000)
+        samples = b"".join(
+            struct.pack("<h", int(12000 * math.sin(2 * math.pi * 440 * i / 16000)))
+            for i in range(4000)
+        )
+        wav.writeframes(samples)
+    tone_wav = buf.getvalue()
+
+    played_audio_urls: list[str] = []
+
+    def serve_audio(route: Route) -> None:
+        played_audio_urls.append(route.request.url)
+        route.fulfill(status=200, content_type="audio/wav", body=tone_wav)
+
+    app.page.route("**/api/sessions/test-session/turns/*/audio", serve_audio)
+    session_id = _live_conversation(app)
+
+    # Submit a typed turn so this page owns its client_turn_id.
+    app.page.locator("#text-toggle").click()
+    app.page.locator("#text").fill("Answer me while hidden")
+    app.page.locator("#send").click()
+    sent_texts = [m for m in app.sent() if m.get("type") == "user_text"]
+    assert len(sent_texts) == 1
+    cid = sent_texts[0]["client_turn_id"]
+
+    # Hide the page and deliver an un-owed assistant turn (different client_turn_id): MUST NOT auto-play!
+    _set_hidden(app, True)
+    app.receive({
+        "type": "transcript",
+        "role": "assistant",
+        "id": 201,
+        "session_id": session_id,
+        "text": "Reply to another device",
+        "language": "en",
+        "has_audio": True,
+        "reply_to_voice_turn_ids": ["other-device-turn"],
+        "owner_generation": "gen-1",
+    })
+    app.page.wait_for_timeout(300)
+    assert played_audio_urls == [], f"un-owed reply must not auto-play, got {played_audio_urls}"
+
+    # Deliver an OWED assistant turn with stored audio (and NO live playout): MUST auto-play and ack answer_shown!
+    app.receive({
+        "type": "transcript",
+        "role": "assistant",
+        "id": 202,
+        "session_id": session_id,
+        "text": "Here is your owed archived reply",
+        "language": "en",
+        "has_audio": True,
+        "reply_to_voice_turn_ids": [cid],
+        "owner_generation": "gen-1",
+    })
+    app.receive({
+        "type": "answer_landed",
+        "landing_id": "land-owed-archived",
+        "session_id": session_id,
+        "assistant_turn_ids": [202],
+        "client_turn_ids": [cid],
+    })
+    waited = 0
+    while (
+        not any("/turns/202/audio" in u for u in played_audio_urls)
+        or "land-owed-archived" not in [m.get("landing_id") for m in app.sent() if m.get("type") == "answer_shown"]
+    ) and waited < 5000:
+        app.page.wait_for_timeout(100)
+        waited += 100
+    assert any("/turns/202/audio" in u for u in played_audio_urls), "owed reply must fetch & play archived WAV"
+    assert "land-owed-archived" in [m.get("landing_id") for m in app.sent() if m.get("type") == "answer_shown"]
+
+
+@pytest.mark.parametrize("width", [320, 390])
+@pytest.mark.parametrize("key", ["voiceRecordingInterruptedDraft", "handsFreeBackgroundStopped"])
+def test_background_notices_fit_within_phone_viewport_widths(
+    app: AppHarness, width: int, key: str
+) -> None:
+    """New background continuity notices stay completely inside their toast container and phone viewport."""
+    app.page.set_viewport_size({"width": width, "height": 667})
+    _live_conversation(app)
+    app.page.evaluate(
+        """(key) => {
+            window.Toast.show({
+                message: window.I18n.t(key),
+                duration: 6000,
+                noticeKey: "test-" + key,
+            });
+        }""",
+        key,
+    )
+    app.page.wait_for_selector(".toast.show", timeout=4000)
+    metrics = app.page.evaluate(
+        """() => {
+            const toast = document.querySelector(".toast.show");
+            const msg = toast.querySelector(".toast-message") || toast;
+            const tr = toast.getBoundingClientRect();
+            const mr = msg.getBoundingClientRect();
+            return {
+                viewportWidth: window.innerWidth,
+                docOverflow: document.documentElement.scrollWidth > window.innerWidth,
+                toastLeft: tr.left,
+                toastRight: tr.right,
+                toastWidth: tr.width,
+                msgLeft: mr.left,
+                msgRight: mr.right,
+                msgOverflowX: msg.scrollWidth > msg.clientWidth + 1,
+                text: msg.textContent.trim(),
+            };
+        }"""
+    )
+    assert metrics["text"], f"missing i18n copy for {key}"
+    assert metrics["docOverflow"] is False, f"horizontal page overflow at {width}px: {metrics}"
+    assert metrics["toastLeft"] >= 0, f"toast clipped left at {width}px: {metrics}"
+    assert metrics["toastRight"] <= metrics["viewportWidth"] + 0.5, f"toast overflows right at {width}px: {metrics}"
+    assert metrics["msgLeft"] >= metrics["toastLeft"] - 0.5, f"message outside toast left: {metrics}"
+    assert metrics["msgRight"] <= metrics["toastRight"] + 0.5, f"message outside toast right: {metrics}"
+    assert metrics["msgOverflowX"] is False, f"message overflows toast width at {width}px: {metrics}"

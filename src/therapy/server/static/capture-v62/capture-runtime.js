@@ -172,9 +172,9 @@ export class CaptureRuntime {
     for (const graph of this.#graphs) graph.cutoff(options);
   }
 
-  // A conversation boundary: a departing page's drain ends; a background reconnect keeps
-  // its released turn's tail draining until proof or the backstop.
-  cutoffParked({departing = false} = {}) {
+  // A conversation boundary: every parked drain ends by default; pass
+  // `{departing: false}` only when preserving a released turn's tail across a non-ending step.
+  cutoffParked({departing = true} = {}) {
     for (const graph of this.#graphs) {
       if (graph.parked && (departing || !graph.hasReleasedTurn)) graph.cutoff();
     }
