@@ -1,7 +1,7 @@
 """Launch an installed app across two real service-worker releases."""
 
 import pytest
-from playwright.sync_api import BrowserContext, expect
+from playwright.sync_api import Browser, BrowserContext, expect
 
 from tests.suites.dom.harness import wait_for_client
 from tests.suites.dom.test_holiday_portraits import dom_browser as dom_browser
@@ -67,3 +67,21 @@ def test_launch_announces_a_new_release_once(phone: BrowserContext, origin: Orig
     page.wait_for_load_state("networkidle")
     expect(page.locator(UPDATED)).to_have_count(0)
     expect(page.locator(UPDATE)).to_have_count(0)
+
+
+def test_first_open_offers_the_next_release(dom_browser: Browser, origin: Origin) -> None:
+    with dom_browser.new_context() as context:
+        page = _open(context, origin)
+        page.wait_for_function("navigator.serviceWorker.controller !== null", timeout=30000)
+        _unlock(page)
+        expect(page.locator(UPDATED)).to_have_count(0)
+        expect(page.locator(UPDATE)).to_have_count(0)
+
+        origin.current = 1
+        page.evaluate("async () => { await (await navigator.serviceWorker.ready).update() }")
+        wait_for_installed_update(page)
+        expect(page.locator(UPDATE + " .msg")).to_have_text("Update ready")
+        expect(page.locator(UPDATE + " .undo")).to_be_visible()
+        page.locator("#more").click()
+        expect(page.locator('.sheet [data-id="update"]')).to_be_visible()
+        assert len(origin.documents) == 1
