@@ -268,10 +268,23 @@ class _ParitySession:
         page.evaluate("""() => {
           window.__vad_ready = false;
           window.__staged_turns = [];
+          window.__parityDrafts = [];
           const origApply = window.applyGraphEffect;
           window.applyGraphEffect = (graph, effect) => {
             if (effect?.type === 'diagnostic' && effect.name === 'capture.vad' && effect.state === 'ready') {
               window.__vad_ready = true;
+            }
+            if (effect?.type === 'draft') {
+              const {id, reason, disposition, continuity, pcm, rawCapture, missingPcm} = effect;
+              window.__parityDrafts.push({
+                id,
+                reason,
+                disposition,
+                continuity,
+                samples: pcm?.length ?? null,
+                rawDiscarded: rawCapture?.discardedFrames ?? null,
+                missingPcm: missingPcm ?? null,
+              });
             }
             return origApply(graph, effect);
           };
@@ -702,6 +715,7 @@ def test_authenticated_real_transport_voice_parity(
                 "Turn 2 POST was not a live postReleasedTurn upload (e.g. retained draft)",
                 held_routes[0].request.url,
                 page.evaluate("() => window.__staged_turns"),
+                page.evaluate("() => window.__parityDrafts"),
             )
             assert held_query.get("capture_mode") == ["hands_free"], held_routes[0].request.url
             session.exit_hands_free()
@@ -854,8 +868,18 @@ def test_authenticated_real_transport_voice_parity(
         else:
             assert ws_errors == [], (engine, ws_errors)
             assert ws_stream_urls, (engine, "expected /api/voice/stream WebSocket under V2=1")
-            assert turn_2_posts == [], (engine, "V2=1 hands-free turn must use WS", turn_2_posts)
-            assert turn_3_posts == [], (engine, "V2=1 manual turn must use WS", turn_3_posts)
+            assert turn_2_posts == [], (
+                engine,
+                "V2=1 hands-free turn must use WS",
+                turn_2_posts,
+                page.evaluate("() => window.__parityDrafts"),
+            )
+            assert turn_3_posts == [], (
+                engine,
+                "V2=1 manual turn must use WS",
+                turn_3_posts,
+                page.evaluate("() => window.__parityDrafts"),
+            )
             _assert_ws_stream_turn(
                 turn_2,
                 only_session_id,
