@@ -158,6 +158,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     addPlayButton,
     playMessage,
     primePlaybackAudio,
+    resumePlayback,
     stopPlayback,
     releasePlayback,
     isPlayingArchived: () => Boolean(
@@ -1641,6 +1642,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
 
   // Settles true once playback has started, false when it paused or failed instead.
   function playAudio(url, button, options = {}) {
+    if (window.TherapyAccountGate?.isHardLocked?.()) return Promise.resolve(false);
     state.pendingReboundEnd = null;
     const audio = sharedPlaybackAudio();
     const resolvedUrl = new URL(url, document.baseURI).href;
@@ -2034,6 +2036,18 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     setPlayButton(state.activePlayButton, false);
   }
 
+  function resumePlayback() {
+    if (window.TherapyAccountGate?.isHardLocked?.()) return false;
+    const audio = state.playbackAudio;
+    const selection = state.playbackSelection;
+    if (!audio || !selection || !audio.paused || audio.ended || audio.error) return false;
+    if (selection.url !== audio.currentSrc || !selection.button?.isConnected) return false;
+    void playAudio(selection.url, selection.button, {
+      autoAdvanceEnabled: selection.autoAdvanceEnabled,
+    });
+    return true;
+  }
+
   function resolveSeekSeconds(end, target, { clampBeforeEnd = false, wrapFromEnd = false } = {}) {
     const hasSeconds = Number.isFinite(target?.seconds);
     const hasRatio = Number.isFinite(target?.ratio);
@@ -2189,10 +2203,19 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     if (selection?.url === audio.currentSrc && !selection.wasInaudible && wasIntended) {
       window.PresentationReceipts?.audioCompleted(selection.button.closest(".msg"), audio);
     }
+    const endedTurnId = selection?.button?.closest(".msg")?.dataset?.turnId ?? null;
+    const endedAudible = Boolean(selection?.url === audio.currentSrc && !selection.wasInaudible && wasIntended);
     setPlayButton(finishedButton, false);
     if (finishedButton && wasIntended && selection?.url === audio.currentSrc) {
       window.VoiceWave?.resetProgress?.(finishedButton);
     }
+    document.dispatchEvent(new CustomEvent("therapy:archived-playback-ended", {
+      detail: {
+        sessionId: selection?.sessionId ?? null,
+        turnId: endedTurnId,
+        audible: endedAudible,
+      },
+    }));
     if (!selection || !wasIntended || selection.url !== audio.currentSrc) return;
     const next = nextAutoAdvanceTarget(selection);
     if (next) void playAudio(next.url, next.button, { autoAdvance: true, scrollIntoView: previousWasVisible });

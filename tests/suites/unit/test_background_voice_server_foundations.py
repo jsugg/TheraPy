@@ -85,7 +85,7 @@ def test_hidden_active_presence_keeps_active_tab_unlocked_while_idle_tab_locks(
     assert catalog.presence(session, visible=False, tab="tab-a", active=True, seq=8) is False
 
 
-def test_hidden_active_presence_rejects_expired_tab_even_when_other_tab_is_visible(
+def test_hidden_active_presence_rejects_expired_tab_without_locking_active_sibling_tab(
     tmp_path: Path,
 ) -> None:
     clock = _Clock()
@@ -95,14 +95,20 @@ def test_hidden_active_presence_rejects_expired_tab_even_when_other_tab_is_visib
     assert catalog.presence(session, visible=False, tab="tab-a", active=False, seq=1) is True
     assert catalog.presence(session, visible=True, tab="tab-b", active=True, seq=1) is True
 
-    # Tab B keeps aggregate unlocked at t+150s, but Tab A sits idle for 305s.
+    # Tab B keeps aggregate unlocked at t+150s, while Tab A sits idle for 305s.
     clock.now += 150.0
     assert catalog.presence(session, visible=True, tab="tab-b", active=True, seq=2) is True
     clock.now += 155.0
     assert catalog.session_locked(session) is False
 
-    # A late active heartbeat from already-expired Tab A must lock rather than bypass per-tab lapse.
+    # A late background heartbeat from already-expired Tab A is rejected locally,
+    # WITHOUT locking the shared sign-in while Tab B is actively sustaining it.
     assert catalog.presence(session, visible=False, tab="tab-a", active=True, seq=2) is False
+    assert catalog.session_locked(session) is False
+    assert catalog.presence(session, visible=True, tab="tab-b", active=True, seq=3) is True
+
+    # Returning to foreground on expired Tab A still locks the sign-in (preserving existing lock rule).
+    assert catalog.presence(session, visible=True, tab="tab-a", active=False, seq=3) is False
     assert catalog.session_locked(session) is True
 
 
@@ -148,17 +154,26 @@ def test_multi_segment_staging_stitching_and_cleanup(tmp_path: Path) -> None:
     assert record.sha256 == expected_sha
     assert record.sample_count == len(expected_pcm) // 2
 
-    # Staging directory is removed after commit, and re-finalize is idempotent.
+    # Staging directory is removed after commit, and re-finalize is idempotent with matching manifest.
     assert not (tmp_path / "audio" / session_id / ".segments" / group_id).exists()
     repeat = store.finalize_voice_segments(
         session_id,
         group_id,
         total_segments=3,
         segment_sha256s=digests,
-        stitched_sha256=expected_sha,
         client_turn_id=group_id,
     )
     assert repeat.sha256 == expected_sha
+
+    # A changed segment manifest for the same turn_id must conflict even without stitched_sha256.
+    with pytest.raises(ValueError, match="conflicts"):
+        store.finalize_voice_segments(
+            session_id,
+            group_id,
+            total_segments=3,
+            segment_sha256s=[digests[0], digests[1], hashlib.sha256(b"\x09\x00" * 800).hexdigest()],
+            client_turn_id=group_id,
+        )
 
     # Staged segments never auto-commit on cancel/discard or session delete.
     cancelled_group = f"cancel-{uuid.uuid4().hex}"
@@ -273,19 +288,27 @@ def test_streamed_tts_archiver_emits_and_binds_answer_playout_including_pre_bind
 
         # Simulate output transport observing start, audio, BotStopped, TTSStopped.
         await archiver._observe_transport_playout(archiver, started)
+        assert archiver.playout_in_progress is True
         await archiver._observe_transport_playout(archiver, audio)
         await archiver._observe_transport_playout(archiver, bot_stopped)
         await archiver._observe_transport_playout(archiver, stopped)
+        assert archiver.playout_in_progress is False
 
-        # Before bind: start emitted with stream_id/execution_id; end is parked (no null turn_id!).
-        playouts_before_bind = [m for m in emitted if m.get("type") == "answer_playout"]
-        assert len(playouts_before_bind) == 1
-        assert playouts_before_bind[0]["phase"] == "start"
-        assert playouts_before_bind[0]["stream_id"] == "stream-1"
-        assert playouts_before_bind[0]["execution_id"] == "exec-stream-1"
-        assert "answer_turn_id" not in playouts_before_bind[0]
+        # End emits immediately at the true transport boundary (even pre-bind),
+        # carrying stream_id + execution_id so the client samples RTP right at audio end.
+        playouts_at_end = [m for m in emitted if m.get("type") == "answer_playout"]
+        assert len(playouts_at_end) == 2
+        assert playouts_at_end[0]["phase"] == "start"
+        assert playouts_at_end[0]["stream_id"] == "stream-1"
+        assert playouts_at_end[0]["execution_id"] == "exec-stream-1"
+        assert "answer_turn_id" not in playouts_at_end[0]
+        assert playouts_at_end[1]["phase"] == "end"
+        assert playouts_at_end[1]["stream_id"] == "stream-1"
+        assert playouts_at_end[1]["execution_id"] == "exec-stream-1"
+        assert playouts_at_end[1]["completed"] is True
+        assert playouts_at_end[1]["audio_ms"] == 100
 
-        # Now bind turn_id=42 -> deferred end flushes immediately with answer_turn_id=42!
+        # Bind arriving afterward updates execution turn_id without emitting a duplicate delayed end.
         await archiver.process_frame(
             _BindSynthesisTurnFrame(
                 execution_id="exec-stream-1",
@@ -300,16 +323,15 @@ def test_streamed_tts_archiver_emits_and_binds_answer_playout_including_pre_bind
 
     playouts = asyncio.run(_run())
     assert len(playouts) == 2
-    assert playouts[1]["phase"] == "end"
-    assert playouts[1]["answer_turn_id"] == 42
-    assert playouts[1]["stream_id"] == "stream-1"
-    assert playouts[1]["completed"] is True
-    assert playouts[1]["audio_ms"] == 100
 
 
-def test_decode_audio_windows_recordings_longer_than_five_minutes() -> None:
+def test_decode_audio_windows_recordings_at_pause_valleys_and_renews_claims() -> None:
     stt = MultilingualWhisperSTTService.__new__(MultilingualWhisperSTTService)
-    seen_sizes: list[int] = []
+    seen_chunks: list[bytes] = []
+    seen_languages: list[str | None] = []
+    renewals: list[tuple[str | None, str | None]] = []
+    stt._on_decode_started = lambda turn_id, claim: renewals.append((turn_id, claim))
+    stt._decode_dependencies = {}
 
     async def _fake_single(
         pcm_int16: bytes,
@@ -324,11 +346,12 @@ def test_decode_audio_windows_recordings_longer_than_five_minutes() -> None:
         redecode: bool = False,
     ) -> DecodedUtterance:
         del samples, no_speech, remote, claim, turn_id, billing_turn_id, redecode
-        seen_sizes.append(len(pcm_int16))
-        idx = len(seen_sizes)
+        seen_chunks.append(pcm_int16)
+        seen_languages.append(language)
+        idx = len(seen_chunks)
         return DecodedUtterance(
             text=f"part {idx}",
-            language=language or "en",
+            language=language or ("es" if idx == 2 else "en"),
             language_probability=0.95,
             segments=2,
             implausible=0,
@@ -338,18 +361,23 @@ def test_decode_audio_windows_recordings_longer_than_five_minutes() -> None:
         )
 
     stt._decode_audio_single = _fake_single  # type: ignore[method-assign]
-    # 11 minutes of 16 kHz mono int16 PCM -> 3 windows (5m, 5m, 1m).
-    eleven_minutes = b"\x01\x00" * (16_000 * 660)
+    # Build 11 minutes of loud audio with an explicit 1s silence valley at 290s (10s before 5m mark).
+    loud = b"\x00\x20" * 16_000  # 1s loud
+    quiet = b"\x00\x00" * 16_000  # 1s silence
+    eleven_minutes = loud * 290 + quiet + loud * 369
     result = asyncio.run(
-        stt._decode_audio(eleven_minutes, None, 0.6, remote=True, claim="c1")
+        stt._decode_audio(eleven_minutes, None, 0.6, remote=True, claim="c1", turn_id="t-long")
     )
-    assert seen_sizes == [
-        300 * 16_000 * 2,
-        300 * 16_000 * 2,
-        60 * 16_000 * 2,
-    ]
+    assert b"".join(seen_chunks) == eleven_minutes
+    assert len(seen_chunks) == 3
+    # First cut lands inside the 290s..291s silence valley, not mid-speech at 300s!
+    assert 290 * 32_000 <= len(seen_chunks[0]) <= 291 * 32_000
+    assert all(len(chunk) <= stt._STT_WINDOW_BYTES for chunk in seen_chunks)
+    # Auto-language is never forced from window 0 onto later windows.
+    assert seen_languages == [None, None, None]
+    # Claim ownership is renewed on every subsequent window!
+    assert renewals == [("t-long", "c1"), ("t-long", "c1")]
     assert result.text == "part 1 part 2 part 3"
-    assert result.language == "en"
     assert result.segments == 6
     assert result.quality == "high"
 

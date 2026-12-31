@@ -1393,6 +1393,9 @@ function handleReplySpeaking(msg) {
   const turnId = Number.isSafeInteger(msg.id) ? String(msg.id) : null;
 
   if (msg.phase === "end") {
+    if (typeof dropActiveLivePlayout === "function") {
+      dropActiveLivePlayout({ executionId, streamId, turnId, discarded: msg.discarded === true });
+    }
     if (msg.discarded !== true) return;
     dropPendingLiveSpeaking({ executionId, streamId, turnId, sessionId });
     let removed = false;
@@ -2362,7 +2365,7 @@ function restoreRepliesAfterTalk() {
 
 function applySpeaker() {
   const on = speakerOverride;
-  botAudio.muted = !on || talkSilencesReplies || pauseSilencesReply || silencingTurnId !== null;
+  botAudio.muted = !on || isHardLocked() || talkSilencesReplies || pauseSilencesReply || silencingTurnId !== null;
   markLivePlayoutInaudible();
   const button = $("speaker");
   button.setAttribute("aria-pressed", String(on));
@@ -2442,23 +2445,33 @@ function syncMediaSessionState() {
     },
     {
       play: () => {
+        if (isHardLocked()) return;
+        pauseSilencesReply = false;
         if (!speakerOverride) {
           speakerOverride = true;
-          applySpeaker();
           sendSpeakerOverride();
         }
-        playLiveReplies();
-        void drainOwedArchivedReplies();
+        applySpeaker();
+        const resumedArchived = window.Companion?.resumePlayback?.() === true;
+        if (!resumedArchived) {
+          playLiveReplies();
+          void drainOwedArchivedReplies();
+        }
+        syncMediaSessionState();
       },
       pause: () => {
         window.Companion?.stopPlayback?.();
         pauseSilencesReply = true;
         applySpeaker();
+        syncMediaSessionState();
       },
       stop: () => {
-        window.Companion?.stopPlayback?.();
+        window.Companion?.releasePlayback?.();
+        owedArchivedReplyQueue.length = 0;
+        queuedArchivedReplyKeys.clear();
         pauseSilencesReply = true;
         applySpeaker();
+        syncMediaSessionState();
       },
     },
   );
@@ -2561,11 +2574,17 @@ const voiceNoticesDeferred = new Map();
 const activeLivePlayouts = new Map();
 const liveAudibleStarted = new Set();
 const liveAudibleCompleted = new Set();
+const archivedAudibleStarted = new Set();
+const archivedAudibleCompleted = new Set();
 const streamIdToPlayoutKey = new Map();
+const executionIdToPlayoutKey = new Map();
+const completedUnboundPlayouts = new Map();
+let currentSoundingPlayoutKey = null;
 const thisPageOwedClientTurnIds = new Set();
 const thisPageOwedUserRowIds = new Set();
 const owedArchivedReplyQueue = [];
 const queuedArchivedReplyKeys = new Set();
+const pendingHiddenLandingWaiters = new Map();
 let drainingArchivedReplies = false;
 
 function rememberBounded(set, value, max = 256) {
@@ -2579,8 +2598,47 @@ function playoutTurnKey(sessionId, ownerGeneration, answerTurnId) {
   return `${sessionId}:${ownerGeneration || ""}:${Number(answerTurnId)}`;
 }
 
+function clearLivePlayoutTracking() {
+  activeLivePlayouts.clear();
+  streamIdToPlayoutKey.clear();
+  executionIdToPlayoutKey.clear();
+  completedUnboundPlayouts.clear();
+  currentSoundingPlayoutKey = null;
+}
+
+function removePlayoutEntry(playout) {
+  if (!playout) return;
+  activeLivePlayouts.delete(playout.key);
+  if (playout.streamId && streamIdToPlayoutKey.get(playout.streamId) === playout.key) {
+    streamIdToPlayoutKey.delete(playout.streamId);
+  }
+  if (playout.executionId && executionIdToPlayoutKey.get(playout.executionId) === playout.key) {
+    executionIdToPlayoutKey.delete(playout.executionId);
+  }
+  if (currentSoundingPlayoutKey === playout.key) currentSoundingPlayoutKey = null;
+}
+
+function dropActiveLivePlayout({ executionId = null, streamId = null, turnId = null, discarded = false } = {}) {
+  const key = (executionId && executionIdToPlayoutKey.get(executionId))
+    || (executionId && activeLivePlayouts.has(executionId) ? executionId : null)
+    || (streamId && streamIdToPlayoutKey.get(streamId))
+    || (streamId && activeLivePlayouts.has(streamId) ? streamId : null)
+    || (turnId ? `turn:${turnId}` : null);
+  const entry = (key && activeLivePlayouts.get(key))
+    || (turnId ? findActivePlayoutForTurn(openSessionId, Number(turnId)) : null);
+  if (entry) {
+    if (discarded) entry.wasInterrupted = true;
+    removePlayoutEntry(entry);
+  }
+  if (discarded) {
+    if (streamId) completedUnboundPlayouts.delete(streamId);
+    if (executionId) completedUnboundPlayouts.delete(executionId);
+    void drainOwedArchivedReplies();
+  }
+}
+
 function livePlayoutInaudible() {
-  return !speakerOverride || talkSilencesReplies || pauseSilencesReply || silencingTurnId !== null
+  return isHardLocked() || !speakerOverride || talkSilencesReplies || pauseSilencesReply || silencingTurnId !== null
     || botAudio.muted || botAudio.volume === 0 || botAudio.paused || botAudio.dataset.priming === "true"
     || botAudio.srcObject?.getAudioTracks().some(track => track.muted);
 }
@@ -2635,14 +2693,15 @@ function samplesShowAudibleProgress(start, current) {
   const received = current.received - start.received;
   const concealed = current.concealed - start.concealed;
   if (received <= 0 || concealed < 0 || received <= concealed) return false;
-  if (Number.isFinite(start.energy) && Number.isFinite(current.energy) && current.energy <= start.energy) {
+  // Require positive audio energy growth so silent RTP frames never spoof audible speech.
+  if (!Number.isFinite(start.energy) || !Number.isFinite(current.energy) || current.energy <= start.energy) {
     return false;
   }
   return true;
 }
 
 function recordAudibleStart(playout) {
-  if (!playout || playout.wasInaudible || livePlayoutInaudible()) return false;
+  if (!playout || playout.wasInaudible || playout.wasInterrupted || livePlayoutInaudible()) return false;
   playout.audibleStarted = true;
   const key = playoutTurnKey(playout.sessionId, playout.ownerGeneration, playout.answerTurnId);
   if (key) rememberBounded(liveAudibleStarted, key);
@@ -2650,19 +2709,57 @@ function recordAudibleStart(playout) {
 }
 
 function bindPlayoutTurnId(streamId, executionId, sessionId, answerTurnId, ownerGeneration) {
-  const key = (executionId && activeLivePlayouts.has(executionId) ? executionId : null)
+  if (!Number.isSafeInteger(answerTurnId) || answerTurnId <= 0) return;
+  const unbound = (streamId && completedUnboundPlayouts.get(streamId))
+    || (executionId && completedUnboundPlayouts.get(executionId))
+    || null;
+  if (unbound && (!sessionId || unbound.sessionId === sessionId)) {
+    if (unbound.streamId) completedUnboundPlayouts.delete(unbound.streamId);
+    if (unbound.executionId) completedUnboundPlayouts.delete(unbound.executionId);
+    const gen = unbound.ownerGeneration || ownerGeneration || activeTranscriptGeneration || "";
+    const turnKey = playoutTurnKey(unbound.sessionId, gen, answerTurnId);
+    if (turnKey) {
+      rememberBounded(liveAudibleStarted, turnKey);
+      rememberBounded(liveAudibleCompleted, turnKey);
+    }
+    if (window.PresentationReceipts?.enabled) {
+      window.PresentationReceipts.liveAudioCompleted({
+        sessionId: unbound.sessionId,
+        answerTurnId,
+        ownerGeneration: gen,
+      });
+    }
+    notifyHiddenLandingWaiters();
+    return;
+  }
+  const key = (executionId && executionIdToPlayoutKey.get(executionId))
+    || (executionId && activeLivePlayouts.has(executionId) ? executionId : null)
     || (streamId && streamIdToPlayoutKey.get(streamId))
     || null;
   if (!key) return;
   const playout = activeLivePlayouts.get(key);
   if (!playout || (sessionId && playout.sessionId !== sessionId)) return;
-  if (Number.isSafeInteger(answerTurnId) && answerTurnId > 0) {
-    playout.answerTurnId = answerTurnId;
-    if (ownerGeneration && !playout.ownerGeneration) playout.ownerGeneration = ownerGeneration;
-    const turnKey = playoutTurnKey(playout.sessionId, playout.ownerGeneration, answerTurnId);
-    if (turnKey && playout.audibleStarted) rememberBounded(liveAudibleStarted, turnKey);
-    if (turnKey && playout.audibleCompleted) rememberBounded(liveAudibleCompleted, turnKey);
+  playout.answerTurnId = answerTurnId;
+  if (ownerGeneration && !playout.ownerGeneration) playout.ownerGeneration = ownerGeneration;
+  const turnKey = playoutTurnKey(playout.sessionId, playout.ownerGeneration, answerTurnId);
+  if (turnKey && playout.audibleStarted) rememberBounded(liveAudibleStarted, turnKey);
+  if (turnKey && playout.audibleCompleted) rememberBounded(liveAudibleCompleted, turnKey);
+  if (turnKey && (playout.audibleStarted || playout.audibleCompleted)) notifyHiddenLandingWaiters();
+}
+
+function resolvePlayoutEntry({ executionId = null, streamId = null, sessionId = null, turnId = null }) {
+  const keys = [
+    executionId && executionIdToPlayoutKey.get(executionId),
+    executionId,
+    streamId && streamIdToPlayoutKey.get(streamId),
+    streamId,
+    turnId ? `turn:${turnId}` : null,
+  ];
+  for (const candidate of keys) {
+    if (candidate && activeLivePlayouts.has(candidate)) return activeLivePlayouts.get(candidate);
   }
+  if (sessionId && turnId) return findActivePlayoutForTurn(sessionId, turnId);
+  return null;
 }
 
 function noteLiveSpeakingSounding(msg) {
@@ -2670,10 +2767,11 @@ function noteLiveSpeakingSounding(msg) {
   const executionId = typeof msg.execution_id === "string" && msg.execution_id ? msg.execution_id : null;
   const streamId = typeof msg.stream_id === "string" && msg.stream_id ? msg.stream_id : null;
   const turnId = Number.isSafeInteger(msg.id) && msg.id > 0 ? msg.id : null;
-  const key = executionId || streamId || (turnId ? `turn:${turnId}` : null);
-  if (!key || !sessionId || !pc || !channel) return;
-  let playout = activeLivePlayouts.get(key);
+  if (!sessionId || !pc || !channel) return;
+  let playout = resolvePlayoutEntry({ executionId, streamId, sessionId, turnId });
   if (!playout) {
+    const key = executionId || streamId || (turnId ? `turn:${turnId}` : null);
+    if (!key) return;
     playout = {
       key,
       sessionId,
@@ -2687,29 +2785,34 @@ function noteLiveSpeakingSounding(msg) {
       wasInaudible: Boolean(livePlayoutInaudible()),
       wasInterrupted: Boolean(userSpeaking || pc.connectionState !== "connected" || isHardLocked()),
       samplesAtStart: inboundAudioSamples(pc),
+      soundingSamplesAtStart: null,
       ending: false,
       sounding: true,
       audibleStarted: false,
       audibleCompleted: false,
     };
     activeLivePlayouts.set(key, playout);
-    if (activeLivePlayouts.size > 16) activeLivePlayouts.delete(activeLivePlayouts.keys().next().value);
+    if (activeLivePlayouts.size > 16) removePlayoutEntry(activeLivePlayouts.values().next().value);
   } else {
     playout.sounding = true;
     if (turnId && !playout.answerTurnId) playout.answerTurnId = turnId;
+    if (executionId && !playout.executionId) playout.executionId = executionId;
+    if (streamId && !playout.streamId) playout.streamId = streamId;
   }
-  if (streamId) streamIdToPlayoutKey.set(streamId, key);
-  if (!livePlayoutInaudible() && botAudioIsAudible()) recordAudibleStart(playout);
+  playout.soundingSamplesAtStart = inboundAudioSamples(playout.connection);
+  currentSoundingPlayoutKey = playout.key;
+  if (streamId) streamIdToPlayoutKey.set(streamId, playout.key);
+  if (executionId) executionIdToPlayoutKey.set(executionId, playout.key);
+  if (!livePlayoutInaudible() && botAudioIsAudible()) {
+    if (recordAudibleStart(playout)) notifyHiddenLandingWaiters();
+  }
 }
 
 async function finishLivePlayout(playout, minimumMs) {
-  const { connection, dataChannel, samplesAtStart, sessionId, answerTurnId, ownerGeneration, key } = playout;
+  const { connection, dataChannel, samplesAtStart, sessionId, answerTurnId, ownerGeneration } = playout;
   const [start, end] = await Promise.all([samplesAtStart, inboundAudioSamples(connection)]);
-  activeLivePlayouts.delete(key);
-  if (playout.streamId && streamIdToPlayoutKey.get(playout.streamId) === key) {
-    streamIdToPlayoutKey.delete(playout.streamId);
-  }
-  if (playout.wasInaudible || playout.wasInterrupted || livePlayoutInaudible()
+  removePlayoutEntry(playout);
+  if (playout.wasInaudible || playout.wasInterrupted || playout.wasOverlapped || livePlayoutInaudible()
     || connection !== pc || !isActiveChannel(dataChannel) || connection.connectionState !== "connected"
     || sessionId !== openSessionId || (activeTranscriptGeneration && ownerGeneration && ownerGeneration !== activeTranscriptGeneration)
     || !start || !end || end.id !== start.id || end.codecId !== start.codecId || end.rate !== start.rate) {
@@ -2729,13 +2832,32 @@ async function finishLivePlayout(playout, minimumMs) {
   }
   playout.audibleStarted = true;
   playout.audibleCompleted = true;
-  const turnKey = playoutTurnKey(sessionId, ownerGeneration || activeTranscriptGeneration, answerTurnId);
+  const gen = ownerGeneration || activeTranscriptGeneration || "";
+  const turnKey = playoutTurnKey(sessionId, gen, playout.answerTurnId ?? answerTurnId);
   if (turnKey) {
     rememberBounded(liveAudibleStarted, turnKey);
     rememberBounded(liveAudibleCompleted, turnKey);
-  }
-  if (window.PresentationReceipts?.enabled && Number.isSafeInteger(answerTurnId) && answerTurnId > 0) {
-    window.PresentationReceipts.liveAudioCompleted({ sessionId, answerTurnId, ownerGeneration });
+    if (window.PresentationReceipts?.enabled) {
+      window.PresentationReceipts.liveAudioCompleted({
+        sessionId,
+        answerTurnId: playout.answerTurnId ?? answerTurnId,
+        ownerGeneration: gen,
+      });
+    }
+    notifyHiddenLandingWaiters();
+  } else if (playout.streamId || playout.executionId) {
+    // Streamed reply finished transport playout before `_bind()` / `transcript` delivered turn_id.
+    const record = {
+      sessionId,
+      ownerGeneration: gen,
+      streamId: playout.streamId,
+      executionId: playout.executionId,
+    };
+    if (playout.streamId) completedUnboundPlayouts.set(playout.streamId, record);
+    if (playout.executionId) completedUnboundPlayouts.set(playout.executionId, record);
+    if (completedUnboundPlayouts.size > 32) {
+      completedUnboundPlayouts.delete(completedUnboundPlayouts.keys().next().value);
+    }
   }
   void drainOwedArchivedReplies();
 }
@@ -2755,19 +2877,27 @@ function handleLivePlayout(message, connection, dataChannel) {
     || typeof ownerGeneration !== "string" || !ownerGeneration || !acceptsTranscriptEvent(message)
     || !isActiveChannel(dataChannel)) return;
   if (message.phase === "start" && answerTurnId === null && !executionId && !streamId) return;
-  const key = executionId
-    || (streamId && streamIdToPlayoutKey.get(streamId))
+  const existing = resolvePlayoutEntry({ executionId, streamId, sessionId, turnId: answerTurnId });
+  const key = existing?.key
+    || executionId
     || streamId
     || (answerTurnId !== null ? `turn:${answerTurnId}` : null);
   if (!key) return;
-  const existing = activeLivePlayouts.get(key);
   const samePeer = existing?.connection === connection && existing.dataChannel === dataChannel;
   const sameAnswer = samePeer && existing.sessionId === sessionId
     && (!existing.ownerGeneration || existing.ownerGeneration === ownerGeneration);
   if (message.phase === "start") {
+    if (pauseSilencesReply && !isHardLocked()) {
+      pauseSilencesReply = false;
+      applySpeaker();
+    }
     if (sameAnswer && !existing.ending) {
       if (answerTurnId && !existing.answerTurnId) existing.answerTurnId = answerTurnId;
+      if (executionId && !existing.executionId) existing.executionId = executionId;
+      if (streamId && !existing.streamId) existing.streamId = streamId;
       existing.ownerGeneration = ownerGeneration;
+      if (streamId) streamIdToPlayoutKey.set(streamId, existing.key);
+      if (executionId) executionIdToPlayoutKey.set(executionId, existing.key);
       return;
     }
     const overlapActive = [...activeLivePlayouts.values()].some(
@@ -2784,9 +2914,10 @@ function handleLivePlayout(message, connection, dataChannel) {
       dataChannel,
       startedMonoMs: performance.now(),
       wasInaudible: Boolean(livePlayoutInaudible()),
-      wasInterrupted: Boolean(overlapActive || userSpeaking
-        || connection.connectionState !== "connected" || isHardLocked()),
+      wasInterrupted: Boolean(userSpeaking || connection.connectionState !== "connected" || isHardLocked()),
+      wasOverlapped: Boolean(overlapActive),
       samplesAtStart: inboundAudioSamples(connection),
+      soundingSamplesAtStart: null,
       ending: false,
       sounding: false,
       audibleStarted: false,
@@ -2794,15 +2925,15 @@ function handleLivePlayout(message, connection, dataChannel) {
     };
     activeLivePlayouts.set(key, entry);
     if (streamId) streamIdToPlayoutKey.set(streamId, key);
-    if (activeLivePlayouts.size > 16) activeLivePlayouts.delete(activeLivePlayouts.keys().next().value);
+    if (executionId) executionIdToPlayoutKey.set(executionId, key);
+    if (activeLivePlayouts.size > 16) removePlayoutEntry(activeLivePlayouts.values().next().value);
   } else if (message.phase === "end" && sameAnswer && !existing.ending) {
     if (answerTurnId && !existing.answerTurnId) existing.answerTurnId = answerTurnId;
     existing.ownerGeneration = ownerGeneration;
     const minimumMs = message.audio_ms * 0.85;
     if (message.completed !== true || !Number.isSafeInteger(message.audio_ms) || message.audio_ms <= 0
       || performance.now() - existing.startedMonoMs < minimumMs) {
-      activeLivePlayouts.delete(key);
-      if (streamId && streamIdToPlayoutKey.get(streamId) === key) streamIdToPlayoutKey.delete(streamId);
+      removePlayoutEntry(existing);
       void drainOwedArchivedReplies();
       return;
     }
@@ -2819,6 +2950,13 @@ function findActivePlayoutForTurn(sessionId, turnId) {
   return null;
 }
 
+function turnHeardAudibly(sessionId, gen, tid) {
+  const tKey = playoutTurnKey(sessionId, gen, tid);
+  if (!tKey) return false;
+  return liveAudibleStarted.has(tKey) || liveAudibleCompleted.has(tKey)
+    || archivedAudibleStarted.has(tKey) || archivedAudibleCompleted.has(tKey);
+}
+
 async function verifyHiddenLiveAudibleStart(sessionId, turnIds, askedOn, viewGeneration) {
   const gen = activeTranscriptGeneration || "";
   const deadline = performance.now() + 1800;
@@ -2833,17 +2971,24 @@ async function verifyHiddenLiveAudibleStart(sessionId, turnIds, askedOn, viewGen
       const tKey = playoutTurnKey(sessionId, gen, tid);
       if (tKey && (liveAudibleStarted.has(tKey) || liveAudibleCompleted.has(tKey))) continue;
       const playout = findActivePlayoutForTurn(sessionId, tid);
-      if (!playout || playout.wasInaudible || livePlayoutInaudible()) {
+      // Require this exact reply to be the one currently sounding on transport output
+      // so a still-playing preceding reply can never satisfy the check for a queued reply.
+      if (!playout || !playout.sounding || currentSoundingPlayoutKey !== playout.key
+        || playout.wasInaudible || playout.wasInterrupted || livePlayoutInaudible()) {
         allStarted = false;
         continue;
       }
       if (botAudioIsAudible()) {
-        recordAudibleStart(playout);
+        if (!recordAudibleStart(playout)) allStarted = false;
         continue;
       }
-      const [start, current] = await Promise.all([playout.samplesAtStart, inboundAudioSamples(playout.connection)]);
-      if (samplesShowAudibleProgress(start, current) && !livePlayoutInaudible()) {
-        recordAudibleStart(playout);
+      const baseline = playout.soundingSamplesAtStart || playout.samplesAtStart;
+      const [start, current] = await Promise.all([baseline, inboundAudioSamples(playout.connection)]);
+      if (channel !== askedOn || conversationViewGeneration !== viewGeneration
+        || isHardLocked() || !speakerOverride || currentSoundingPlayoutKey !== playout.key) {
+        return false;
+      }
+      if (samplesShowAudibleProgress(start, current) && recordAudibleStart(playout)) {
         continue;
       }
       allStarted = false;
@@ -2862,6 +3007,11 @@ function landingIsOwedByThisPage(landing) {
   for (const cid of landing.clientTurnIds || []) {
     if (thisPageOwedClientTurnIds.has(cid)) return true;
   }
+  for (const tid of landing.assistantTurnIds || []) {
+    const bubble = messageForTurn(landing.sessionId, tid);
+    const answersRow = Number(bubble?.dataset?.answersTurnId);
+    if (Number.isSafeInteger(answersRow) && thisPageOwedUserRowIds.has(answersRow)) return true;
+  }
   return false;
 }
 
@@ -2879,32 +3029,75 @@ function isOwedAssistantTurn(msg) {
 
 function liveReplySoundingForTurn(sessionId, turnId) {
   const playout = findActivePlayoutForTurn(sessionId, turnId);
-  if (playout && !playout.ending && !playout.wasInaudible && !livePlayoutInaudible()) return true;
+  if (playout && !playout.ending && !playout.wasInaudible && !playout.wasInterrupted && !livePlayoutInaudible()) return true;
   return Boolean(window.Companion?.hasActiveLiveSpeaking?.() && !livePlayoutInaudible());
+}
+
+function enqueueOwedArchivedReply(sessionId, turnId, ownerGeneration) {
+  const turnKey = playoutTurnKey(sessionId, ownerGeneration || activeTranscriptGeneration, turnId);
+  if (!turnKey) return false;
+  if (liveAudibleCompleted.has(turnKey) || archivedAudibleStarted.has(turnKey)
+    || archivedAudibleCompleted.has(turnKey)) {
+    return false;
+  }
+  if (queuedArchivedReplyKeys.has(turnKey)) return true;
+  queuedArchivedReplyKeys.add(turnKey);
+  owedArchivedReplyQueue.push({
+    key: turnKey,
+    sessionId,
+    turnId: String(turnId),
+    ownerGeneration: ownerGeneration || activeTranscriptGeneration || "",
+  });
+  if (owedArchivedReplyQueue.length > 16) owedArchivedReplyQueue.shift();
+  return true;
 }
 
 function noteDurableAssistantTurn(msg) {
   if (!msg || msg.role !== "assistant" || !Number.isSafeInteger(msg.id)) return;
   if (msg.stream_id) {
-    bindPlayoutTurnId(msg.stream_id, null, msg.session_id, msg.id, msg.owner_generation);
+    bindPlayoutTurnId(msg.stream_id, msg.execution_id || null, msg.session_id, msg.id, msg.owner_generation);
+  }
+  if (Number.isSafeInteger(msg.answers_turn_id) && msg.session_id === openSessionId) {
+    const bubble = messageForTurn(msg.session_id, msg.id);
+    if (bubble) bubble.dataset.answersTurnId = String(msg.answers_turn_id);
   }
   if (!msg.has_audio || msg.session_id !== openSessionId) return;
-  const turnKey = playoutTurnKey(msg.session_id, msg.owner_generation || activeTranscriptGeneration, msg.id);
-  if (!turnKey || liveAudibleCompleted.has(turnKey)) return;
   if (!isOwedAssistantTurn(msg)) return;
-  if (queuedArchivedReplyKeys.has(turnKey)) return;
-  queuedArchivedReplyKeys.add(turnKey);
-  owedArchivedReplyQueue.push({
-    key: turnKey,
-    sessionId: msg.session_id,
-    turnId: String(msg.id),
-    ownerGeneration: msg.owner_generation || activeTranscriptGeneration || "",
-  });
-  if (owedArchivedReplyQueue.length > 16) owedArchivedReplyQueue.shift();
+  if (!enqueueOwedArchivedReply(msg.session_id, msg.id, msg.owner_generation)) return;
   if (!liveReplySoundingForTurn(msg.session_id, msg.id)) {
     void drainOwedArchivedReplies();
   }
 }
+
+function notifyHiddenLandingWaiters() {
+  for (const [landingId, waiter] of [...pendingHiddenLandingWaiters]) {
+    const { landing, askedOn, viewGeneration, resolve } = waiter;
+    if (landingAckSuperseded(landing, askedOn, viewGeneration) || !landingsAwaitingView.has(landingId)) {
+      pendingHiddenLandingWaiters.delete(landingId);
+      resolve(false);
+      continue;
+    }
+    const gen = activeTranscriptGeneration || "";
+    const allHeard = landing.assistantTurnIds.every((tid) => turnHeardAudibly(landing.sessionId, gen, tid));
+    if (allHeard && !isHardLocked() && speakerOverride) {
+      pendingHiddenLandingWaiters.delete(landingId);
+      resolve(true);
+    }
+  }
+}
+
+document.addEventListener("therapy:archived-playback-ended", (event) => {
+  const { sessionId, turnId, audible } = event.detail || {};
+  if (audible && sessionId && turnId) {
+    const key = playoutTurnKey(sessionId, activeTranscriptGeneration || "", turnId);
+    if (key) {
+      rememberBounded(archivedAudibleStarted, key);
+      rememberBounded(archivedAudibleCompleted, key);
+      notifyHiddenLandingWaiters();
+    }
+  }
+  void drainOwedArchivedReplies();
+});
 
 async function drainOwedArchivedReplies() {
   if (drainingArchivedReplies || !speakerOverride || isHardLocked()) return;
@@ -2914,9 +3107,11 @@ async function drainOwedArchivedReplies() {
   try {
     while (owedArchivedReplyQueue.length > 0) {
       if (!speakerOverride || isHardLocked() || userSpeaking || window.VoiceDock?.isLatched?.()
-        || nativeGesture !== null || captureActive) break;
+        || nativeGesture !== null || captureActive
+        || window.Companion?.isPlayingArchived?.() || window.Companion?.hasActiveLiveSpeaking?.()) break;
       const item = owedArchivedReplyQueue[0];
-      if (item.sessionId !== openSessionId || liveAudibleCompleted.has(item.key)) {
+      if (item.sessionId !== openSessionId || liveAudibleCompleted.has(item.key)
+        || archivedAudibleStarted.has(item.key) || archivedAudibleCompleted.has(item.key)) {
         owedArchivedReplyQueue.shift();
         continue;
       }
@@ -2929,6 +3124,8 @@ async function drainOwedArchivedReplies() {
         ?? Promise.resolve(false)
       );
       if (!started) break;
+      rememberBounded(archivedAudibleStarted, item.key);
+      notifyHiddenLandingWaiters();
       if (document.hidden) window.TherapyAccountGate?.noteBackgroundActivity?.();
       break;
     }
@@ -2953,34 +3150,62 @@ async function acknowledgeHiddenLandingIfAudible(landing, askedOn, viewGeneratio
     landing.sessionId, landing.assistantTurnIds, askedOn, viewGeneration,
   );
   if (liveAudible) {
+    if (isHardLocked() || !speakerOverride || livePlayoutInaudible()) {
+      noteOutOfView();
+      return;
+    }
     if (!landingsAwaitingView.delete(landing.landingId)) return;
     if (landingAckSuperseded(landing, askedOn, viewGeneration)) return;
     askedOn.send(JSON.stringify({ type: "answer_shown", landing_id: landing.landingId }));
     noteLanding(landing, "heard-hidden-live");
     return;
   }
-  // 2) If not playing live and owned by this page (e.g. cross_slot / post-reconnect), try archived WAV.
-  if (!landingIsOwedByThisPage(landing) || userSpeaking || window.VoiceDock?.isLatched?.() || nativeGesture !== null) {
+  // 2) If not playing live and owned by this page (e.g. cross_slot / post-reconnect),
+  //    route every un-heard turn through the single ordered archived playback queue.
+  if (!landingIsOwedByThisPage(landing) || userSpeaking || window.VoiceDock?.isLatched?.()
+    || nativeGesture !== null || captureActive) {
     noteOutOfView();
     return;
   }
   if (landingAckSuperseded(landing, askedOn, viewGeneration)) return;
-  let reply = landingReply(landing);
-  if (!reply?.dataset.audioUrl) {
-    if (await (reading ?? readLanding(landing, askedOn, viewGeneration))) {
-      reply = landingReply(landing);
-    }
+  const missingAudio = landing.assistantTurnIds.some((tid) => !messageForTurn(landing.sessionId, tid)?.dataset.audioUrl);
+  if (missingAudio) {
+    await (reading ?? readLanding(landing, askedOn, viewGeneration));
     if (landingAckSuperseded(landing, askedOn, viewGeneration)) return;
   }
-  if (!reply?.dataset.audioUrl || !speakerOverride || isHardLocked()) {
+  if (isHardLocked() || !speakerOverride || userSpeaking || window.VoiceDock?.isLatched?.()
+    || nativeGesture !== null || captureActive) {
     noteOutOfView();
     return;
   }
-  const heard = await (
-    window.Companion?.playMessage?.(reply, { autoAdvanceEnabled: false })
-    ?? Promise.resolve(false)
+  const gen = activeTranscriptGeneration || "";
+  const allHaveAudioOrHeard = landing.assistantTurnIds.every((tid) =>
+    turnHeardAudibly(landing.sessionId, gen, tid)
+    || Boolean(messageForTurn(landing.sessionId, tid)?.dataset.audioUrl),
   );
-  if (!heard) {
+  if (!allHaveAudioOrHeard) {
+    noteOutOfView();
+    return;
+  }
+  for (const tid of landing.assistantTurnIds) {
+    enqueueOwedArchivedReply(landing.sessionId, tid, gen);
+  }
+  const alreadyAllHeard = landing.assistantTurnIds.every((tid) => turnHeardAudibly(landing.sessionId, gen, tid));
+  let heardAll = alreadyAllHeard;
+  if (!heardAll) {
+    const waiterPromise = new Promise((resolve) => {
+      pendingHiddenLandingWaiters.set(landing.landingId, { landing, askedOn, viewGeneration, resolve });
+    });
+    void drainOwedArchivedReplies();
+    let timer;
+    heardAll = await Promise.race([
+      waiterPromise,
+      new Promise((resolve) => { timer = setTimeout(() => resolve(false), 1800); }),
+    ]);
+    clearTimeout(timer);
+    pendingHiddenLandingWaiters.delete(landing.landingId);
+  }
+  if (!heardAll || isHardLocked() || !speakerOverride) {
     noteOutOfView();
     return;
   }
@@ -3551,6 +3776,7 @@ function disconnectConversation(
   releaseTurnHold(); // while the channel can still carry it
   if (conversationEnded) userSpeakingEnded(userSpeaking?.turnId, "lifecycle");
   liveReplyStartedAt = null;
+  clearLivePlayoutTracking();
   clearTransientLiveSpeaking();
   restoreReplyAfterHandsFree();
   if (channel) {
@@ -6227,7 +6453,10 @@ function replayLedgerPress() {
     if (rebuildDock) mountNativeDock(captureGraph);
     return;
   }
-  startExternalNativeGesture({detail: {mode: pending.mode}, preventDefault() {}}, {latchedTap: !pending.dockId});
+  startExternalNativeGesture(
+    {detail: {mode: pending.mode, latched: Boolean(pending.latched || rebuildDock?.isLatched?.())}, preventDefault() {}},
+    {latchedTap: !pending.dockId},
+  );
   if (pending.end) finishExternalNativeGesture({detail: pending.end});
   else if (rebuildDock && pending.dockId && externalNativeId) {
     // Still open: the graph's dock carries it from here, under the graph's id for it.
@@ -9094,6 +9323,11 @@ async function connect(
       if (msg.type === "session" && msg.capabilities?.includes?.("voice_turn_upload_v1")) {
         captureRuntime.allowPosts(dataChannel);
       }
+      if (msg.type === "session") {
+        captureRuntime.setSegmentUploadEnabled(
+          Boolean(msg.capabilities?.includes?.("voice_segment_upload_v1")),
+        );
+      }
       // Addressed to the conversation that produced it, exactly as turn states
       // are. A refusal is decided by a backstop that waits for the server to
       // stop working on the turn, which can be twenty seconds — long enough
@@ -9271,11 +9505,13 @@ async function connect(
         });
       }
       listenForBotAudio(event.streams[0]);
-      const playback = botAudio.play();
-      if (playback) {
-        playback.catch(() => telemetry.enqueue({
-          name: "playback_failure", outcome: "error",
-        }));
+      if (!isHardLocked()) {
+        const playback = botAudio.play();
+        if (playback) {
+          playback.catch(() => telemetry.enqueue({
+            name: "playback_failure", outcome: "error",
+          }));
+        }
       }
       event.track?.addEventListener?.("unmute", playLiveReplies);
     };
@@ -9776,6 +10012,8 @@ function sendText(value = $("text").value, waiting = null, existingClientTurnId 
     timer: null,
   };
   pending.timer = setTimeout(() => {
+    const idx = pendingTypedEchoes.indexOf(pending);
+    if (idx >= 0) pendingTypedEchoes.splice(idx, 1);
     element.removeAttribute("data-awaiting-echo");
     if (!element.dataset.turnId && element.dataset.echoReceived !== "true") {
       element.dataset.echoTimedOut = "true";
@@ -13718,6 +13956,9 @@ document.addEventListener("therapy:covered", (event) => {
   owedArchivedReplyQueue.length = 0;
   queuedArchivedReplyKeys.clear();
   interruptLivePlayout();
+  applySpeaker();
+  if (!botAudio.paused && botAudio.dataset.priming !== "true") botAudio.pause();
+  syncMediaSessionState();
   revokeVoiceInput();
   const reached = ledgerCapture(captureGraph) && (captureGraph.source
     || [...nativeRows.values()].some(row => row.graph === captureGraph && !row.ended));
@@ -13746,6 +13987,9 @@ document.addEventListener("therapy:covered", (event) => {
 });
 
 document.addEventListener("therapy:uncovered", () => {
+  applySpeaker();
+  playLiveReplies();
+  syncMediaSessionState();
   if (pc && voiceMicrophoneEnabled) void requestVoiceMicrophone();
   void loadConversationStyle();
   void syncPushIfGranted();
@@ -13844,9 +14088,27 @@ document.addEventListener("visibilitychange", (event) => {
       noticeKey: "hands-free-background-stopped",
     });
   }
-  if (backgroundMicInterrupted && !pushToTalk && voiceMicrophoneEnabled && !micTrack) {
+  if (captureGraph) resumeAudioCaptureGraph();
+  if (backgroundMicInterrupted && voiceMicrophoneEnabled && !isHardLocked()) {
     backgroundMicInterrupted = false;
-    void requestVoiceMicrophone();
+    if (!micTrack || micTrack.readyState !== "live") {
+      if (micTrack) {
+        micTrack.stop();
+        micTrack = null;
+        stopMicLevel();
+      }
+      void requestVoiceMicrophone();
+    } else if (micTrack.muted) {
+      const stalledTrack = micTrack;
+      setTimeout(() => {
+        if (document.hidden || isHardLocked() || micTrack !== stalledTrack || !stalledTrack.muted) return;
+        if (micSenderRoute) void queueMicSenderTrack(micSenderRoute, null).catch(() => {});
+        stalledTrack.stop();
+        micTrack = null;
+        stopMicLevel();
+        void requestVoiceMicrophone();
+      }, 250);
+    }
   }
   playLiveReplies();
   void drainOwedArchivedReplies();
@@ -14124,6 +14386,7 @@ async function postKeptRecording(intent) {
 // The channel carried 21-32 KB/s on the owner's phone, where this took 1.9 s for 1 MB.
 // Multi-segment stitched recording staging for click-to-talk turns > 9 minutes.
 const stagedRecordingSegments = new Map();
+const discardedSegmentGroups = new Set();
 
 function voiceUploadHeaders(accountId = null) {
   return {
@@ -14132,10 +14395,28 @@ function voiceUploadHeaders(accountId = null) {
   };
 }
 
+function sendDiscardSegmentsRequest(session, groupId, accountId = null) {
+  if (!session || !groupId) return;
+  void fetch(
+    `/api/sessions/${encodeURIComponent(session)}/voice-segments/${encodeURIComponent(groupId)}`,
+    {
+      method: "DELETE",
+      keepalive: true,
+      headers: voiceUploadHeaders(accountId),
+    },
+  ).catch(() => {});
+}
+
 async function uploadVoiceSegment(session, groupId, segmentIndex, entry, accountId = null, signal = undefined) {
+  if (discardedSegmentGroups.has(groupId)) return false;
   if (entry.uploaded) return true;
   if (!session || !navigator.onLine || voiceAccountId() !== accountId || !entry.pcm) return false;
   if (entry.promise) return entry.promise;
+  const group = stagedRecordingSegments.get(groupId);
+  const groupSignal = group?.abort?.signal;
+  const combinedSignal = signal && groupSignal && typeof AbortSignal.any === "function"
+    ? AbortSignal.any([signal, groupSignal])
+    : (signal || groupSignal);
   entry.promise = (async () => {
     try {
       const response = await fetch(
@@ -14143,13 +14424,18 @@ async function uploadVoiceSegment(session, groupId, segmentIndex, entry, account
         {
           method: "POST",
           body: entry.pcm,
-          signal,
+          signal: combinedSignal,
           headers: {"Content-Type": "application/octet-stream", ...voiceUploadHeaders(accountId)},
         },
       );
+      if (discardedSegmentGroups.has(groupId) || group?.discarded) {
+        if (response.ok) sendDiscardSegmentsRequest(session, groupId, accountId);
+        return false;
+      }
       if (response.ok) {
         entry.uploaded = true;
-        entry.pcm = null; // Free browser RAM once durably staged on server.
+        entry.pcm = null; // Free browser RAM once durably staged on server (IDB holds fallback copy).
+        void captureRecoveryStore?.markSegmentUploaded?.(groupId, segmentIndex, entry.sha256);
         return true;
       }
       return false;
@@ -14164,15 +14450,27 @@ async function uploadVoiceSegment(session, groupId, segmentIndex, entry, account
 
 async function stageRolledSegment(effect) {
   const {groupId, segmentIndex, pcm, session, accountId = null} = effect;
-  const sha256 = await CaptureV62.pcmDigest(pcm);
+  if (discardedSegmentGroups.has(groupId)) return;
+  // Register synchronously BEFORE async hashing so a cancel mid-hash sees the group.
   let group = stagedRecordingSegments.get(groupId);
   if (!group) {
-    group = {session: session || openSessionId, accountId, segments: new Map()};
+    group = {
+      session: session || openSessionId,
+      accountId,
+      abort: new AbortController(),
+      discarded: false,
+      segments: new Map(),
+    };
     stagedRecordingSegments.set(groupId, group);
   }
   if (!group.session && (session || openSessionId)) group.session = session || openSessionId;
+  const sha256 = await CaptureV62.pcmDigest(pcm);
+  if (discardedSegmentGroups.has(groupId) || group.discarded || stagedRecordingSegments.get(groupId) !== group) {
+    return;
+  }
   const entry = {pcm, sha256, uploaded: false, promise: null};
   group.segments.set(segmentIndex, entry);
+  void captureRecoveryStore?.stageSegment?.(groupId, segmentIndex, pcm, sha256);
   if (group.session) {
     void uploadVoiceSegment(group.session, groupId, segmentIndex, entry, accountId);
   }
@@ -14181,6 +14479,7 @@ async function stageRolledSegment(effect) {
 function flushStagedSegmentsForSession(sessionId) {
   if (!sessionId) return;
   for (const [groupId, group] of stagedRecordingSegments) {
+    if (group.discarded || discardedSegmentGroups.has(groupId)) continue;
     if (!group.session) group.session = sessionId;
     if (group.session !== sessionId) continue;
     for (const [index, entry] of group.segments) {
@@ -14192,72 +14491,142 @@ function flushStagedSegmentsForSession(sessionId) {
 }
 
 function discardStagedSegments(groupId, sessionId = null) {
+  rememberBounded(discardedSegmentGroups, groupId, 128);
   const group = stagedRecordingSegments.get(groupId);
   stagedRecordingSegments.delete(groupId);
+  if (group) {
+    group.discarded = true;
+    group.abort?.abort();
+  }
+  void captureRecoveryStore?.clearStagedSegments?.(groupId);
   const targetSession = sessionId || group?.session || openSessionId;
   if (!group || !targetSession) return;
-  void fetch(
-    `/api/sessions/${encodeURIComponent(targetSession)}/voice-segments/${encodeURIComponent(groupId)}`,
-    {
-      method: "DELETE",
-      keepalive: true,
-      headers: voiceUploadHeaders(group.accountId),
-    },
-  ).catch(() => {});
+  sendDiscardSegmentsRequest(targetSession, groupId, group.accountId);
+}
+
+async function hydrateStagedGroup(groupId, session, accountId) {
+  let group = stagedRecordingSegments.get(groupId);
+  if (!group) {
+    const persisted = await (captureRecoveryStore?.readStagedSegments?.(groupId) ?? Promise.resolve([]));
+    if (!persisted.length) return null;
+    group = {
+      session,
+      accountId,
+      abort: new AbortController(),
+      discarded: false,
+      segments: new Map(),
+    };
+    for (const row of persisted) {
+      group.segments.set(row.segmentIndex, {
+        pcm: row.pcm,
+        sha256: row.sha256,
+        uploaded: row.uploaded === true,
+        promise: null,
+      });
+    }
+    stagedRecordingSegments.set(groupId, group);
+  }
+  return group;
 }
 
 async function postStitchedRecordingStatus(intent) {
   const {id, session, pcm, persona, accountId = null, signal, onset, captureMode, segmentCount} = intent;
   if (!session || !navigator.onLine || voiceAccountId() !== accountId) return "retry";
-  const group = stagedRecordingSegments.get(id);
-  if (!group) return "gone";
-  group.session = session;
-  const count = Number.isSafeInteger(segmentCount) && segmentCount > 0 ? segmentCount : group.segments.size;
-  const finalIndex = count;
-  const finalSha = await CaptureV62.pcmDigest(pcm);
-  const existingFinal = group.segments.get(finalIndex);
-  if (!existingFinal || (!existingFinal.uploaded && existingFinal.sha256 !== finalSha)) {
-    group.segments.set(finalIndex, {pcm, sha256: finalSha, uploaded: false, promise: null});
-  }
-
-  const totalSegments = count + 1;
-  const shaList = [];
-  for (let i = 0; i < totalSegments; i += 1) {
-    const seg = group.segments.get(i);
-    if (!seg) return "gone";
-    if (!seg.uploaded) {
-      const ok = await uploadVoiceSegment(session, id, i, seg, accountId, signal);
-      if (!ok) return "retry";
+  const run = (async () => {
+    const group = await hydrateStagedGroup(id, session, accountId);
+    if (!group) return "gone";
+    group.session = session;
+    const count = Number.isSafeInteger(segmentCount) && segmentCount > 0 ? segmentCount : group.segments.size;
+    const finalIndex = count;
+    const finalSha = await CaptureV62.pcmDigest(pcm);
+    const existingFinal = group.segments.get(finalIndex);
+    if (!existingFinal || (!existingFinal.uploaded && existingFinal.sha256 !== finalSha)) {
+      group.segments.set(finalIndex, {pcm, sha256: finalSha, uploaded: false, promise: null});
+      void captureRecoveryStore?.stageSegment?.(id, finalIndex, pcm, finalSha);
     }
-    shaList.push(seg.sha256);
-  }
-  const response = await fetch(
-    `/api/sessions/${encodeURIComponent(session)}/voice-segments/${encodeURIComponent(id)}/finalize`,
-    {
-      method: "POST",
-      signal,
-      headers: {"Content-Type": "application/json", ...voiceUploadHeaders(accountId)},
-      body: JSON.stringify({
-        total_segments: totalSegments,
-        segment_sha256s: shaList,
-        turn_id: id,
-        persona: persona || null,
-        capture_mode: captureMode || "manual",
-        existing: false,
-        ...(onset?.client_session_epoch_id ? {client_session_epoch_id: onset.client_session_epoch_id} : {}),
-        ...(Number.isFinite(onset?.onset_mono_ms) ? {onset_mono_ms: onset.onset_mono_ms} : {}),
-      }),
-    },
-  );
-  if (response.ok) {
-    stagedRecordingSegments.delete(id);
-    return "accepted";
-  }
-  if ([409, 410, 412, 413, 422].includes(response.status)) {
-    stagedRecordingSegments.delete(id);
-    return "gone";
-  }
-  return [401, 423, 429, 502, 503, 504].includes(response.status) ? "retry" : "refused";
+
+    const totalSegments = count + 1;
+    const shaList = [];
+    for (let i = 0; i < totalSegments; i += 1) {
+      const seg = group.segments.get(i);
+      if (!seg) return "gone";
+      if (!seg.uploaded) {
+        if (!seg.pcm) {
+          const persisted = await (captureRecoveryStore?.readStagedSegments?.(id) ?? Promise.resolve([]));
+          const match = persisted.find((row) => row.segmentIndex === i && row.pcm);
+          if (match) seg.pcm = match.pcm;
+        }
+        if (!seg.pcm) return "gone";
+        const ok = await uploadVoiceSegment(session, id, i, seg, accountId, signal);
+        if (!ok) return "retry";
+      }
+      shaList.push(seg.sha256);
+    }
+    const response = await fetch(
+      `/api/sessions/${encodeURIComponent(session)}/voice-segments/${encodeURIComponent(id)}/finalize`,
+      {
+        method: "POST",
+        signal,
+        headers: {"Content-Type": "application/json", ...voiceUploadHeaders(accountId)},
+        body: JSON.stringify({
+          total_segments: totalSegments,
+          segment_sha256s: shaList,
+          turn_id: id,
+          persona: persona || null,
+          capture_mode: captureMode || "manual",
+          existing: false,
+          ...(onset?.client_session_epoch_id ? {client_session_epoch_id: onset.client_session_epoch_id} : {}),
+          ...(Number.isFinite(onset?.onset_mono_ms) ? {onset_mono_ms: onset.onset_mono_ms} : {}),
+        }),
+      },
+    );
+    if (response.ok) {
+      stagedRecordingSegments.delete(id);
+      void captureRecoveryStore?.clearStagedSegments?.(id);
+      return "accepted";
+    }
+    if (response.status === 409) {
+      const payload = await response.json().catch(() => null);
+      const missing = Array.isArray(payload?.missing_segments) ? payload.missing_segments : null;
+      if (missing?.length) {
+        const persisted = await (captureRecoveryStore?.readStagedSegments?.(id) ?? Promise.resolve([]));
+        const byIndex = new Map(persisted.map((row) => [row.segmentIndex, row]));
+        let allRecoverable = true;
+        for (const idx of missing) {
+          const seg = group.segments.get(idx);
+          const restoredPcm = seg?.pcm || byIndex.get(idx)?.pcm || (idx === finalIndex ? pcm : null);
+          if (!seg || !restoredPcm) {
+            allRecoverable = false;
+            break;
+          }
+          seg.pcm = restoredPcm;
+          seg.uploaded = false;
+        }
+        if (allRecoverable) return "retry";
+      }
+      stagedRecordingSegments.delete(id);
+      void captureRecoveryStore?.clearStagedSegments?.(id);
+      return "gone";
+    }
+    if ([410, 412, 413, 422].includes(response.status)) {
+      stagedRecordingSegments.delete(id);
+      void captureRecoveryStore?.clearStagedSegments?.(id);
+      return "gone";
+    }
+    return [401, 423, 429, 502, 503, 504].includes(response.status) ? "retry" : "refused";
+  })();
+  // Register finalize with the typed-send barrier so text sent right after Stop
+  // cannot overtake the stitched voice turn in session presentation order.
+  const uploadEntry = {
+    sessionId: session || null,
+    ownershipToken: session ? null : conversationOwnershipToken,
+    promise: null,
+  };
+  uploadEntry.promise = run
+    .catch(() => {})
+    .finally(() => inFlightVoiceUploads.delete(uploadEntry));
+  inFlightVoiceUploads.add(uploadEntry);
+  return run;
 }
 
 async function postStitchedRecording(intent) {
@@ -14469,7 +14838,10 @@ function applyNativeInput(graph, event) {
     const row = nativeRows.get(id);
     if (row && event.latched === true) row.latched = true;
   } else if (type === "release" || type === "cancel" || type === "draft") {
-    if (type === "cancel" && stagedRecordingSegments.has(id)) discardStagedSegments(id);
+    if (type === "cancel") {
+      rememberBounded(discardedSegmentGroups, id, 128);
+      if (stagedRecordingSegments.has(id)) discardStagedSegments(id);
+    }
     if (type === "draft") dismissHoldToTalkHint();
     const row = nativeRows.get(id);
     const blocked = type === "release" && row?.promoted && !row.policyAdmitted && !micInputPolicyReady();
@@ -14592,6 +14964,7 @@ function applyGraphEffect(graph, effect) {
   }
   if (effect.type === "discarded" || effect.type === "not-recorded" || effect.type === "refused") {
     for (const id of effect.ids ?? [effect.id]) {
+      rememberBounded(discardedSegmentGroups, id, 128);
       if (stagedRecordingSegments.has(id)) discardStagedSegments(id, effect.session);
     }
   }
@@ -14857,7 +15230,12 @@ function startExternalNativeGesture(event, options) {
   }
   const row = nativeRows.get(externalNativeId);
   if (row?.promoted || (!row && !captureGraph.ledger.canPromoteColdPress(externalNativeId))) return false;
-  captureGraph.ledger.input({type: "promote", id: externalNativeId, mode: event.detail.mode}, options);
+  captureGraph.ledger.input({
+    type: "promote",
+    id: externalNativeId,
+    mode: event.detail.mode,
+    ...(event.detail.latched === true ? {latched: true} : {}),
+  }, options);
   return true;
 }
 

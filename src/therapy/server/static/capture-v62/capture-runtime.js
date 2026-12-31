@@ -84,6 +84,7 @@ export class CaptureRuntime {
   #captureOnset;
   #joined = false;
   #meterPolicy = null;
+  #segmentUploadEnabled = false;
   #checkTurn;
   #turnChecks = new Map();
   #breaker = {failures: 0, retryAt: 0, trial: false};
@@ -186,6 +187,13 @@ export class CaptureRuntime {
     }
   }
 
+  setSegmentUploadEnabled(enabled) {
+    this.#segmentUploadEnabled = enabled === true;
+    for (const graph of this.#graphs) {
+      if (!graph.parked) graph.input({type: "segment-policy", enabled: this.#segmentUploadEnabled});
+    }
+  }
+
   graph(options) {
     if (this.#closed) throw new Error("capture runtime closed");
     const graph = new CaptureGraph({...options, route: this.#route,
@@ -271,6 +279,7 @@ export class CaptureRuntime {
     });
     this.#graphs.add(graph);
     if (this.#meterPolicy) graph.input({type: "meter-policy", ...this.#meterPolicy});
+    if (this.#segmentUploadEnabled) graph.input({type: "segment-policy", enabled: true});
     return graph;
   }
 
@@ -424,6 +433,10 @@ export class CaptureRuntime {
 
   #effect(graph, effect, streamCapture) {
     switch (effect.type) {
+      case "segment-ready": {
+        this.#dispatch.cancelProvisional(effect.id);
+        break;
+      }
       case "publication": {
         const job = {graph, effect, streamCapture, intent: null};
         this.#jobs.set(effect.id, job);

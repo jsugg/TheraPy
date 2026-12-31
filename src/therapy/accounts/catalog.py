@@ -1204,11 +1204,29 @@ class Catalog:
                 return True
             if (visible or active) and away_at is not None and lock.protected:
                 away_since = max(away_at, lock.unlocked_at or away_at)
-                if now - away_since >= (self._lock_after or lock_after_seconds()):
-                    connection.execute(
-                        "UPDATE sign_in_sessions SET unlocked_at = NULL WHERE id = ?",
-                        (session_id,),
-                    )
+                limit = self._lock_after or lock_after_seconds()
+                if now - away_since >= limit:
+                    # A returning foreground tab locks the sign-in (even if another tab is open),
+                    # while a late background heartbeat from an expired hidden tab is rejected
+                    # locally without locking another tab that is still actively sustaining the sign-in.
+                    other_live_tab = False
+                    if not visible:
+                        unlocked_at = lock.unlocked_at or 0.0
+                        other_live_tab = (
+                            connection.execute(
+                                "SELECT 1 FROM sign_in_tabs"
+                                " WHERE session_id = ? AND tab != ?"
+                                "   AND (away_at IS NULL OR MAX(away_at, ?) > ?)"
+                                " LIMIT 1",
+                                (session_id, tab, unlocked_at, now - limit),
+                            ).fetchone()
+                            is not None
+                        )
+                    if not other_live_tab:
+                        connection.execute(
+                            "UPDATE sign_in_sessions SET unlocked_at = NULL WHERE id = ?",
+                            (session_id,),
+                        )
                     return False
             next_seq = seq if seq is not None else last_seq
             next_away_at = None if visible else (now if active else (away_at or now))

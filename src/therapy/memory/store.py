@@ -2885,96 +2885,130 @@ class MemoryStore:
 
         digest = hashlib.sha256(pcm).hexdigest()
         sample_count = len(pcm) // 2
-        now = _utc_now()
         with self._connect() as connection:
             # Serialize ordinal allocation and its placement clock.
             with _voice_write(connection):
-                # Before quota and dedupe: a deleted conversation is said so.
-                if _session_deleted(connection, session_id):
-                    raise SessionDeletedError(session_id)
-                existing = connection.execute(
-                    "SELECT * FROM voice_intake WHERE client_turn_id = ?",
-                    (client_turn_id,),
-                ).fetchone()
-                if existing is None:
-                    usage = connection.execute(
-                        """
-                        SELECT COUNT(*) AS turn_count,
-                               COALESCE(SUM(length(pcm)), 0) AS byte_count
-                        FROM voice_intake
-                        WHERE state NOT IN ('completed', 'unheard', 'failed')
-                           OR (state = 'failed' AND length(pcm) > 0)
-                        """
-                    ).fetchone()
-                    assert usage is not None
-                    pending_count = cast(int, usage["turn_count"])
-                    pending_bytes = cast(int, usage["byte_count"])
-                    if (
-                        pending_count >= self._voice_intake_max_turns
-                        or pending_bytes + len(pcm) > self._voice_intake_max_bytes
-                    ):
-                        raise VoiceIntakeCapacityError(
-                            "durable voice intake storage is full"
-                        )
-                    connection.execute(
-                        "INSERT OR IGNORE INTO sessions "
-                        "(id, started_at, persona, lease_g) VALUES (?, ?, ?, ?)",
-                        (session_id, now, persona_for(persona).id, lease_g),
-                    )
-                    ordinal = cast(
-                        int,
-                        connection.execute(
-                            "SELECT COALESCE(MAX(session_ordinal), 0) + 1 "
-                            "FROM voice_intake WHERE session_id = ?",
-                            (session_id,),
-                        ).fetchone()[0],
-                    )
-                    # Placed at acceptance: an utterance enters the conversation
-                    # when it is sent, not when its words are decoded.
-                    position = _next_presentation_seq(connection, session_id)
-                    admitted_at = time.time()
-                    connection.execute(
-                        """
-                        INSERT INTO voice_intake (
-                            client_turn_id, session_id, session_ordinal, pcm,
-                            sample_rate, sample_count, sha256, state, attempts,
-                            created_at, updated_at, outcome, claim_token,
-                            claim_expires_at, assistant_turn_id, revision,
-                            presentation_seq, recovery_admit_until, stream_provenance
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending_transcription',
-                                  0, ?, ?, NULL, NULL, NULL, NULL, 1, ?, ?, ?)
-                        """,
-                        (
-                            client_turn_id,
-                            session_id,
-                            ordinal,
-                            pcm,
-                            sample_rate,
-                            sample_count,
-                            digest,
-                            now,
-                            now,
-                            position,
-                            admitted_at + _recovery_placement_s(),
-                            json.dumps({"capture_mode": capture_mode})
-                            if capture_mode in ("manual", "hands_free") else None,
-                        ),
-                    )
-                    _pause_ordinal_placement(connection, admitted_at, turn=client_turn_id)
-                    existing = connection.execute(
-                        "SELECT * FROM voice_intake WHERE client_turn_id = ?",
-                        (client_turn_id,),
-                    ).fetchone()
-                assert existing is not None
-                record = _voice_intake_record(
-                    existing, owner_generation(connection) if capture_generation else None,
+                return self._accept_voice_intake_in_tx(
+                    connection,
+                    session_id,
+                    client_turn_id,
+                    pcm,
+                    sample_rate,
+                    digest=digest,
+                    sample_count=sample_count,
+                    persona=persona,
+                    lease_g=lease_g,
+                    capture_generation=capture_generation,
+                    capture_mode=capture_mode,
                 )
-                if (
-                    record.sample_rate != sample_rate
-                    or record.sample_count != sample_count
-                    or record.sha256 != digest
-                ):
-                    raise ValueError("client_turn_id conflicts with accepted audio")
+
+    def _accept_voice_intake_in_tx(
+        self,
+        connection: sqlite3.Connection,
+        session_id: str,
+        client_turn_id: str,
+        pcm: bytes,
+        sample_rate: int,
+        *,
+        digest: str,
+        sample_count: int,
+        persona: str | None = None,
+        lease_g: int = 0,
+        capture_generation: bool = False,
+        capture_mode: str | None = None,
+        segment_sha256s: Sequence[str] | None = None,
+    ) -> VoiceIntakeRecord:
+        now = _utc_now()
+        # Before quota and dedupe: a deleted conversation is said so.
+        if _session_deleted(connection, session_id):
+            raise SessionDeletedError(session_id)
+        existing = connection.execute(
+            "SELECT * FROM voice_intake WHERE client_turn_id = ?",
+            (client_turn_id,),
+        ).fetchone()
+        if existing is None:
+            usage = connection.execute(
+                """
+                SELECT COUNT(*) AS turn_count,
+                       COALESCE(SUM(length(pcm)), 0) AS byte_count
+                FROM voice_intake
+                WHERE state NOT IN ('completed', 'unheard', 'failed')
+                   OR (state = 'failed' AND length(pcm) > 0)
+                """
+            ).fetchone()
+            assert usage is not None
+            pending_count = cast(int, usage["turn_count"])
+            pending_bytes = cast(int, usage["byte_count"])
+            if (
+                pending_count >= self._voice_intake_max_turns
+                or pending_bytes + len(pcm) > self._voice_intake_max_bytes
+            ):
+                raise VoiceIntakeCapacityError(
+                    "durable voice intake storage is full"
+                )
+            connection.execute(
+                "INSERT OR IGNORE INTO sessions "
+                "(id, started_at, persona, lease_g) VALUES (?, ?, ?, ?)",
+                (session_id, now, persona_for(persona).id, lease_g),
+            )
+            ordinal = cast(
+                int,
+                connection.execute(
+                    "SELECT COALESCE(MAX(session_ordinal), 0) + 1 "
+                    "FROM voice_intake WHERE session_id = ?",
+                    (session_id,),
+                ).fetchone()[0],
+            )
+            # Placed at acceptance: an utterance enters the conversation
+            # when it is sent, not when its words are decoded.
+            position = _next_presentation_seq(connection, session_id)
+            admitted_at = time.time()
+            provenance_obj: dict[str, object] = {}
+            if capture_mode in ("manual", "hands_free"):
+                provenance_obj["capture_mode"] = capture_mode
+            if segment_sha256s is not None:
+                provenance_obj["segment_sha256s"] = list(segment_sha256s)
+            connection.execute(
+                """
+                INSERT INTO voice_intake (
+                    client_turn_id, session_id, session_ordinal, pcm,
+                    sample_rate, sample_count, sha256, state, attempts,
+                    created_at, updated_at, outcome, claim_token,
+                    claim_expires_at, assistant_turn_id, revision,
+                    presentation_seq, recovery_admit_until, stream_provenance
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending_transcription',
+                          0, ?, ?, NULL, NULL, NULL, NULL, 1, ?, ?, ?)
+                """,
+                (
+                    client_turn_id,
+                    session_id,
+                    ordinal,
+                    pcm,
+                    sample_rate,
+                    sample_count,
+                    digest,
+                    now,
+                    now,
+                    position,
+                    admitted_at + _recovery_placement_s(),
+                    json.dumps(provenance_obj) if provenance_obj else None,
+                ),
+            )
+            _pause_ordinal_placement(connection, admitted_at, turn=client_turn_id)
+            existing = connection.execute(
+                "SELECT * FROM voice_intake WHERE client_turn_id = ?",
+                (client_turn_id,),
+            ).fetchone()
+        assert existing is not None
+        record = _voice_intake_record(
+            existing, owner_generation(connection) if capture_generation else None,
+        )
+        if (
+            record.sample_rate != sample_rate
+            or record.sample_count != sample_count
+            or record.sha256 != digest
+        ):
+            raise ValueError("client_turn_id conflicts with accepted audio")
         return record
 
     def _validated_segment_dir(self, session_id: str, group_id: str) -> tuple[str, Path]:
@@ -3058,6 +3092,7 @@ class MemoryStore:
                     raise SessionDeletedError(canonical_session_id)
                 if existing and not self.has_session(canonical_session_id):
                     raise KeyError(canonical_session_id)
+                staged_bytes = self._sweep_abandoned_voice_segments()
                 segment_path = confined_data_path(group_dir / f"{segment_index:04d}.pcm")
                 if segment_path.exists():
                     existing_bytes = segment_path.read_bytes()
@@ -3070,7 +3105,6 @@ class MemoryStore:
                             "bytes": len(pcm),
                         }
                     raise ValueError("segment conflicts with staged audio")
-                staged_bytes = self._sweep_abandoned_voice_segments()
                 if staged_bytes + len(pcm) > self._voice_segment_max_bytes:
                     raise VoiceIntakeCapacityError("staged voice segment storage is full")
                 group_dir.mkdir(parents=True, exist_ok=True)
@@ -3123,6 +3157,7 @@ class MemoryStore:
         if not turn_id or len(turn_id) > 256:
             raise ValueError("client_turn_id must contain 1..256 characters")
 
+        expected_manifest = list(segment_sha256s)
         with self._connect() as connection:
             with _voice_write(connection):
                 if _session_deleted(connection, canonical_session_id):
@@ -3136,9 +3171,23 @@ class MemoryStore:
                 ).fetchone()
                 if already is not None:
                     record = _voice_intake_record(already)
-                    if record.session_id != canonical_session_id or (
-                        stitched_sha256 is not None and record.sha256 != stitched_sha256
-                    ):
+                    if record.session_id != canonical_session_id:
+                        raise ValueError("client_turn_id conflicts with accepted audio")
+                    if stitched_sha256 is not None and record.sha256 != stitched_sha256:
+                        raise ValueError("client_turn_id conflicts with accepted audio")
+                    raw_prov = cast(str | None, already["stream_provenance"])
+                    stored_manifest: object = None
+                    if raw_prov:
+                        try:
+                            parsed = json.loads(raw_prov)
+                            if isinstance(parsed, dict):
+                                stored_manifest = cast(dict[str, object], parsed).get("segment_sha256s")
+                        except (TypeError, ValueError):
+                            stored_manifest = None
+                    if stored_manifest is not None:
+                        if stored_manifest != expected_manifest:
+                            raise ValueError("client_turn_id conflicts with accepted audio")
+                    elif stitched_sha256 is None:
                         raise ValueError("client_turn_id conflicts with accepted audio")
                     shutil.rmtree(group_dir, ignore_errors=True)
                     return record
@@ -3155,7 +3204,7 @@ class MemoryStore:
                     if (
                         not chunk
                         or len(chunk) % 2
-                        or hashlib.sha256(chunk).hexdigest() != segment_sha256s[index]
+                        or hashlib.sha256(chunk).hexdigest() != expected_manifest[index]
                     ):
                         missing.append(index)
                         continue
@@ -3166,28 +3215,36 @@ class MemoryStore:
                 if missing:
                     raise VoiceSegmentsMissingError(missing)
                 stitched = b"".join(pieces)
-                if stitched_sha256 is not None and hashlib.sha256(stitched).hexdigest() != stitched_sha256:
+                stitched_digest = hashlib.sha256(stitched).hexdigest()
+                if stitched_sha256 is not None and stitched_digest != stitched_sha256:
                     raise ValueError("stitched audio digest conflicts with staged segments")
 
-        record = self.accept_voice_intake(
-            canonical_session_id,
-            turn_id,
-            stitched,
-            VOICE_SEGMENT_RATE,
-            persona=persona,
-            lease_g=lease_g,
-            capture_mode=capture_mode,
-        )
-        shutil.rmtree(group_dir, ignore_errors=True)
-        return record
+                record = self._accept_voice_intake_in_tx(
+                    connection,
+                    canonical_session_id,
+                    turn_id,
+                    stitched,
+                    VOICE_SEGMENT_RATE,
+                    digest=stitched_digest,
+                    sample_count=len(stitched) // 2,
+                    persona=persona,
+                    lease_g=lease_g,
+                    capture_mode=capture_mode,
+                    segment_sha256s=expected_manifest,
+                )
+                shutil.rmtree(group_dir, ignore_errors=True)
+                return record
 
     def discard_voice_segments(self, session_id: str, group_id: str) -> bool:
         """Delete staged segments for a cancelled or discarded multi-segment recording."""
         _, group_dir = self._validated_segment_dir(session_id, group_id)
-        if not group_dir.exists():
-            return False
-        shutil.rmtree(group_dir, ignore_errors=True)
-        return True
+        with self._connect() as connection:
+            with _voice_write(connection):
+                existed = group_dir.exists()
+                if existed:
+                    shutil.rmtree(group_dir, ignore_errors=True)
+                self._sweep_abandoned_voice_segments()
+                return existed
 
     def record_stream_provenance(
         self, session_id: str, client_turn_id: str, sha256: str, provenance: str

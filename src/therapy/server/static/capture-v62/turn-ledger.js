@@ -858,6 +858,27 @@ function readRange(source, first, end) {
   return pcm;
 }
 
+// Strict contiguous range read: returns null if any sample in [first, end) is
+// uncovered by a delivered frame, preventing silent zero-fill across gaps.
+function readRangeStrict(source, first, end) {
+  if (!(end > first)) return null;
+  const pcm = new Int16Array(end - first);
+  let coveredThrough = first;
+  for (const frame of source.frames) {
+    const frameEnd = frame.first + frame.pcm.length;
+    if (frameEnd <= first) continue;
+    if (frame.first > coveredThrough) return null;
+    const start = Math.max(coveredThrough, frame.first);
+    const limit = Math.min(end, frameEnd);
+    if (start < limit) {
+      pcm.set(frame.pcm.subarray(start - frame.first, limit - frame.first), start - first);
+      coveredThrough = limit;
+    }
+    if (coveredThrough === end) return pcm;
+  }
+  return null;
+}
+
 export class TurnLedger {
   #sources = new Map();
   #rows = new Map();
@@ -1686,7 +1707,7 @@ export class TurnLedger {
       pressSample: Number.isSafeInteger(event.pressSample) ? event.pressSample : null, releaseSample: null,
       replayed: event.replayed === true, renderEnabledAtPress: event.renderEnabledAtPress === true,
       promoted: false, latched: event.latched === true, granted: null, releaseUs: null, nativeReleaseUs: null, interruptedUs: null, proposal: null,
-      segmentStart: null, segmentCount: 0, totalSegmentSamples: 0,
+      segmentStart: null, segmentCount: 0, totalSegmentSamples: 0, segmentFault: null,
       checkpointRevision: 0, checkpoint: null, writing: null,
     };
     if (source?.render) {
@@ -1892,7 +1913,7 @@ export class TurnLedger {
     const manual = a.pressSample === null;
     if (manual && !stopped && this.#barrierUs <= a.releaseUs + width) return;
     const coldPrefix = recoveredColdPrefix(a, first, end, a.releaseUs);
-    const problem = this.#renderProofFailure(a, {first, end, endMapping: a.endFrames,
+    const problem = a.segmentFault || this.#renderProofFailure(a, {first, end, endMapping: a.endFrames,
       endFrame: manual ? frameTarget(source, a.endFrames, a.releaseUs, nativeReadEnd(source, a.rawReleaseOrdinal))?.frame ?? Infinity : null},
       stamp.state, false, coldPrefix);
     if (problem) {
@@ -2137,6 +2158,13 @@ export class TurnLedger {
       if (!(a.segmentCount > 0) && !hasSound(source, first, end)) {
         if (lossy(continuity) || this.#gapped(source, first, end)) this.#unproved(a, end, effects);
         else this.#silent(a, end, effects);
+        continue;
+      }
+      if (a.segmentFault) {
+        this.#draft(a, releaseInPage(a, this.#clock.lower), effects, {
+          reason: a.segmentFault,
+          continuity: {continuity: "unconfirmed", gaps: 0, discardedFrames: null},
+        });
         continue;
       }
       if (continuity.continuity === "unconfirmed") {
@@ -2747,7 +2775,7 @@ export class TurnLedger {
     const askedEnd = proved?.end ?? (Number.isFinite(endUs) || nativeReleaseUs !== null
       ? boundary(source, endUs, nativeReleaseUs, clock.lower) : Infinity);
     const edges = (proved !== null || this.#startProved(row, source)) && askedEnd <= source.count;
-    if (this.#covered(source, first, end, row) && !hasSound(source, first, end)) {
+    if (!(row.segmentCount > 0) && this.#covered(source, first, end, row) && !hasSound(source, first, end)) {
       if (!edges || lossy(continuity ?? this.#continuity(row, first, end, atUs)) || this.#gapped(source, first, end)) {
         this.#unproved(row, end, effects);
       } else this.#silent(row, end, effects);
@@ -2773,6 +2801,7 @@ export class TurnLedger {
       const overrun = nativeReleaseUs === null && Number.isFinite(draftEndUs) && (paced === -Infinity || row.nativeAssignment?.continuity.discardedFrames > 0) && !beyondBound && !pendingRise
         ? {overrunBoundUs: clock.width + PROCESSOR_END_LATENCY_US} : {};
       effects.push({type: "draft", ...this.#identity(row), first, end: kept, granted: row.granted === true, reason,
+        ...(row.segmentCount > 0 ? {segmentCount: row.segmentCount} : {}),
         disposition, continuity: continuity?.continuity, ...overrun, pcm: readRange(source, first, kept)});
       source.frontier = kept;
     } else effects.push({type: "not-recorded", ...this.#identity(row), reason: "unproved_capture"});
@@ -2883,13 +2912,17 @@ export class TurnLedger {
   // Seamlessly cut a finished bounded segment from a long latched click-to-talk
   // recording, freeing its earlier PCM from RAM while keeping the open row
   // contiguous at the exact next sample (zero gap, zero overlap).
+  // Applies the same continuity/coverage proofs as ordinary publication before
+  // committing or pruning any loss evidence, and preserves any recovered cold-start
+  // prefix on segment 0.
   rolloverLatched(sourceId, segmentSamples) {
     if (!Number.isSafeInteger(segmentSamples) || segmentSamples <= 0) return null;
     const source = this.#sources.get(sourceId);
     if (!source?.rate) return null;
     const rowsOnSource = [...this.#rows.values()].filter(row => row.source === source);
     const row = rowsOnSource[0];
-    if (!row || !row.promoted || !row.latched || !row.granted || released(row) || row.interruptedUs !== null) {
+    if (!row || !row.promoted || !row.latched || !row.granted || row.segmentFault
+      || released(row) || row.interruptedUs !== null) {
       return null;
     }
     const range = this.#range(row);
@@ -2897,8 +2930,49 @@ export class TurnLedger {
     if (start === null || start < (source.frames[0]?.first ?? 0)) return null;
     if (source.count - start < segmentSamples) return null;
     const cutEnd = start + segmentSamples;
-    const pcm = readRange(source, start, cutEnd);
-    if (pcm.length !== segmentSamples) return null;
+    let coldPrefix = null;
+    if (source.render) {
+      const stamp = source.stampProof.runs.length ? this.#stampRange(row) : {state: "none"};
+      if (stamp.state === "failed") {
+        row.segmentFault = "frame_stamp_no_catchup";
+        return null;
+      }
+      if (stamp.state !== "none") return null;
+      coldPrefix = row.segmentCount === 0 ? recoveredColdPrefix(row, start, cutEnd, null) : null;
+      const problem = this.#renderProofFailure(
+        row,
+        {first: start, end: cutEnd, endMapping: null, endFrame: frameAt(source, cutEnd)},
+        stamp.state,
+        false,
+        coldPrefix,
+      );
+      if (problem) {
+        row.segmentFault = problem;
+        return null;
+      }
+    } else {
+      if (!this.#clock) return null;
+      if (row.segmentCount === 0 && range?.startProved === false) {
+        row.segmentFault = "late_source";
+        return null;
+      }
+      if (!this.#covered(source, start, cutEnd, row) || this.#gapped(source, start, cutEnd)
+        || lossy(this.#continuity(row, start, cutEnd))) {
+        row.segmentFault = "producer_drop";
+        return null;
+      }
+    }
+    const bodyPcm = readRangeStrict(source, start, cutEnd);
+    if (!bodyPcm || bodyPcm.length !== segmentSamples) {
+      row.segmentFault = "producer_drop";
+      return null;
+    }
+    const prefixPcm = coldPrefix?.pcm?.length ? coldPrefix.pcm : null;
+    const pcm = prefixPcm ? new Int16Array(prefixPcm.length + bodyPcm.length) : bodyPcm;
+    if (prefixPcm) {
+      pcm.set(prefixPcm, 0);
+      pcm.set(bodyPcm, prefixPcm.length);
+    }
     const segmentIndex = row.segmentCount;
     row.segmentStart = cutEnd;
     row.segmentCount = segmentIndex + 1;

@@ -192,12 +192,54 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
     return ranges;
   }
 
+  const segmentResamplers = new Map();
+
+  function resampleContinuous(id, inputPcm, nativeRate, {flush = false} = {}) {
+    if (nativeRate === CAPTURE_RATE) {
+      if (flush) segmentResamplers.delete(id);
+      return inputPcm;
+    }
+    let resampler = segmentResamplers.get(id);
+    if (!resampler) {
+      resampler = new PcmResampler(nativeRate, CAPTURE_RATE);
+      segmentResamplers.set(id, resampler);
+    }
+    const chunks = [];
+    let total = 0;
+    for (let offset = 0; offset < inputPcm.length; offset += PCM_TRANSFER_SAMPLES) {
+      const piece = resampler.push(inputPcm.subarray(offset, offset + PCM_TRANSFER_SAMPLES));
+      if (piece.length) {
+        chunks.push(piece);
+        total += piece.length;
+      }
+    }
+    if (flush) {
+      segmentResamplers.delete(id);
+      const tail = resampler.flush();
+      if (tail.length) {
+        chunks.push(tail);
+        total += tail.length;
+      }
+    }
+    const out = new Int16Array(total);
+    let written = 0;
+    for (const piece of chunks) {
+      out.set(piece, written);
+      written += piece.length;
+    }
+    return out;
+  }
+
   function postEffect(effect) {
     const arrays = [];
     if (effect.pcm && (effect.type === "publication" || effect.type === "segment-ready"
       || effect.type === "draft" && !effect.missingPcm?.length)) {
       const nativeRate = effect.rate;
-      const pcm = normalizePcm(effect.pcm, nativeRate);
+      const pcm = effect.type === "segment-ready"
+        ? resampleContinuous(effect.id, effect.pcm, nativeRate, {flush: false})
+        : effect.type === "publication" && effect.segmentCount > 0 && segmentResamplers.has(effect.id)
+          ? resampleContinuous(effect.id, effect.pcm, nativeRate, {flush: true})
+          : normalizePcm(effect.pcm, nativeRate);
       const replyMarks = effect.type === "publication"
         ? replyRangesFor(effect.source, effect.first, effect.end, nativeRate,
             effect.first - (effect.coldPrefixSamples ?? 0), 0, pcm.length)
@@ -249,6 +291,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
   }
 
   let manualSegmentSeconds = DEFAULT_MANUAL_SEGMENT_S;
+  let segmentUploadEnabled = false;
   const floorBeatSent = new Map();
 
   function observeCaptureProgress(source) {
@@ -261,7 +304,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       floorBeatSent.set(id, sampleOffset);
       postEffect({type: "floor-heartbeat", id, sampleOffset, latched});
     }
-    if (latched && Number.isFinite(manualSegmentSeconds) && manualSegmentSeconds > 0) {
+    if (segmentUploadEnabled && latched && Number.isFinite(manualSegmentSeconds) && manualSegmentSeconds > 0) {
       const segmentSamples = Math.max(1, Math.round(manualSegmentSeconds * rate));
       const segment = ledger.rolloverLatched(source, segmentSamples);
       if (segment) {
@@ -327,6 +370,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
           handsFreeIds.delete(id);
           tapIds.delete(id);
           floorBeatSent.delete(id);
+          segmentResamplers.delete(id);
         }
       }
       postEffect(effect);
@@ -1667,6 +1711,10 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
         }
         if (handsFree && !wasHandsFree) vadFailed = false;
         if (handsFree) startVad();
+        return;
+      }
+      if (event.type === "segment-policy") {
+        segmentUploadEnabled = event.enabled === true;
         return;
       }
       if (event.type === "turn-check-result") {

@@ -156,8 +156,11 @@ export class VoiceOutbox {
       this.#settled({id, session: destination, outcome: "gone"});
       return "done";
     }
-    const {turnId, session, pcm, persona, accountId, onset, captureMode} = intent;
-    const outcome = await this.#post({id: turnId, session, pcm, persona, accountId, onset, captureMode, signal});
+    const {turnId, session, pcm, persona, accountId, onset, captureMode, segmentCount} = intent;
+    const outcome = await this.#post({
+      id: turnId, session, pcm, persona, accountId, onset, captureMode, signal,
+      ...(segmentCount > 0 ? {segmentCount} : {}),
+    });
     if (!current()) return "later";
     if (outcome === "retry" || outcome === "refused") return outcome;
     this.#store.discard(id);

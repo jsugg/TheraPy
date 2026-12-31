@@ -4528,6 +4528,40 @@ class MultilingualWhisperSTTService(WhisperSTTService):
         )
 
     _STT_WINDOW_BYTES: Final = 300 * 16_000 * 2  # 5 min @ 16 kHz mono int16 (9.6 MB << 32 MB IPC)
+    _STT_SPLIT_SEARCH_BYTES: Final = 20 * 16_000 * 2  # 20 s lookback for quietest pause valley
+    _STT_SPLIT_FRAME_BYTES: Final = 320 * 2  # 20 ms RMS frame @ 16 kHz mono int16
+
+    @classmethod
+    def _find_window_split_byte(cls, pcm_int16: bytes, start: int, max_window_bytes: int) -> int:
+        """Choose an even byte offset <= `start + max_window_bytes` at the quietest pause valley.
+
+        Searching the trailing 20 s of each window avoids slicing mid-word on natural pauses
+        while guaranteeing every sub-window stays within `max_window_bytes`.
+        """
+        hard_end = min(len(pcm_int16), start + max_window_bytes)
+        hard_end -= (hard_end - start) % 2
+        if hard_end >= len(pcm_int16):
+            return len(pcm_int16)
+        frame = cls._STT_SPLIT_FRAME_BYTES
+        search_start = max(start + frame, hard_end - cls._STT_SPLIT_SEARCH_BYTES)
+        search_start += (search_start - start) % 2
+        if hard_end - search_start < frame:
+            return hard_end
+        slice_bytes = pcm_int16[search_start:hard_end]
+        num_frames = len(slice_bytes) // frame
+        if num_frames <= 0:
+            return hard_end
+        samples = np.frombuffer(
+            slice_bytes[: num_frames * frame], dtype=np.int16
+        ).reshape(num_frames, frame // 2).astype(np.float32)
+        energies = np.mean(samples * samples, axis=1)
+        # Prefer the latest quietest frame (closest to target window size on ties).
+        min_energy = float(np.min(energies))
+        quiet_indices = np.flatnonzero(energies <= max(min_energy * 1.1, 1e-6))
+        best_frame = int(quiet_indices[-1]) if quiet_indices.size else int(np.argmin(energies))
+        split = search_start + best_frame * frame + frame // 2
+        split -= (split - start) % 2
+        return max(start + 2, min(hard_end, split))
 
     async def _decode_audio(
         self,
@@ -4545,9 +4579,9 @@ class MultilingualWhisperSTTService(WhisperSTTService):
         """One pass on the active backend, with its ordinary execution budget.
 
         Recordings longer than `_STT_WINDOW_BYTES` (e.g. multi-segment stitched
-        click-to-talk turns) are decoded in contiguous 5-minute windows so every
+        click-to-talk turns) are decoded in pause-aligned <=5-minute windows so every
         backend (inference IPC 32 MB limit, Parakeet ONNX RAM, and Scribe session
-        limits) handles arbitrary durations cleanly.
+        limits) handles arbitrary durations cleanly without expiring claim ownership.
         """
         if len(pcm_int16) > self._STT_WINDOW_BYTES:
             return await self._decode_audio_windowed(
@@ -4585,26 +4619,38 @@ class MultilingualWhisperSTTService(WhisperSTTService):
         redecode: bool = False,
     ) -> DecodedUtterance:
         parts: list[DecodedUtterance] = []
-        chosen_language = language
         window_size = self._STT_WINDOW_BYTES
-        for offset in range(0, len(pcm_int16), window_size):
-            chunk = pcm_int16[offset : offset + window_size]
+        offset = 0
+        window_idx = 0
+        while offset < len(pcm_int16):
+            end = self._find_window_split_byte(pcm_int16, offset, window_size)
+            chunk = pcm_int16[offset:end]
+            offset = end
             if not chunk:
                 continue
+            if window_idx > 0:
+                # Renew claim hold and ingress dependency on actual multi-window progress
+                # so long recordings (>10 min) never lose ownership mid-pass.
+                if self._on_decode_started is not None:
+                    self._on_decode_started(turn_id, claim)
+                now_mono = time.monotonic()
+                extra_s = _decode_deadline_s()
+                for dep in self._decode_dependencies.values():
+                    if dep.claim == claim and dep.turn_id == turn_id:
+                        dep.deadline_at = max(dep.deadline_at, now_mono + extra_s)
             part = await self._decode_audio_single(
                 chunk,
                 None,
                 no_speech,
                 remote=remote,
                 claim=claim,
-                language=chosen_language,
+                language=language,
                 turn_id=None,
                 billing_turn_id=billing_turn_id,
                 redecode=redecode,
             )
             parts.append(part)
-            if chosen_language is None and part.text.strip() and part.language:
-                chosen_language = part.language
+            window_idx += 1
         texts = [part.text.strip() for part in parts if part.text.strip()]
         combined_text = " ".join(texts)
         qualities: list[TranscriptQuality] = [
@@ -4613,9 +4659,19 @@ class MultilingualWhisperSTTService(WhisperSTTService):
         combined_quality: TranscriptQuality = (
             quality_of_parts(qualities) if qualities else "empty"
         )
-        detected_language = chosen_language or next(
-            (part.language for part in parts if part.language), None
-        )
+        detected_language = language
+        if detected_language is None:
+            weighted = [
+                (len(part.text.strip()), part.language_probability, part.language)
+                for part in parts
+                if part.text.strip() and part.language
+            ]
+            if weighted:
+                detected_language = max(weighted)[2]
+            else:
+                detected_language = next(
+                    (part.language for part in parts if part.language), None
+                )
         probs = [part.language_probability for part in parts if part.text.strip()]
         recognizer = next((part.recognizer for part in parts if part.recognizer), None)
         return DecodedUtterance(
@@ -7572,6 +7628,7 @@ class PersistedVoiceTurn:
     audio_claim: str | None = None
     synthesis_id: str | None = None
     client_turn_id: str | None = None
+    answers_turn_id: int | None = None
     retry_user_turn_id: int | None = None
     reply_to_voice_turn_ids: tuple[str, ...] = ()
     emotion_recording: EmotionRecording | None = None
@@ -13544,6 +13601,7 @@ class MemoryStoreReplyStreams:
             audio_claim=stream.claim_token if voiced else None,
             synthesis_id=execution_id if voiced else None,
             client_turn_id=ids[0] if len(ids) == 1 else None,
+            answers_turn_id=promoted.answers_turn_id,
             reply_to_voice_turn_ids=ids,
             presentation_seq=promoted.presentation_seq,
         )
@@ -15519,6 +15577,8 @@ class BotTextRelay(FrameProcessor):
             message["stream_id"] = stream.stream.stream_id
         if persisted.reply_to_voice_turn_ids:
             message["reply_to_voice_turn_ids"] = list(persisted.reply_to_voice_turn_ids)
+        if persisted.answers_turn_id is not None:
+            message["answers_turn_id"] = persisted.answers_turn_id
         await self.push_frame(OutputTransportMessageUrgentFrame(message=message))
         _count_data_channel("transcript", "sent")
         _record_reply_words_sent(text)
@@ -16112,6 +16172,8 @@ class BotTextRelay(FrameProcessor):
                 )
                 if persisted.retry_user_turn_id is not None:
                     message["retry_user_turn_id"] = persisted.retry_user_turn_id
+                if persisted.answers_turn_id is not None:
+                    message["answers_turn_id"] = persisted.answers_turn_id
                 if persisted.reply_to_voice_turn_ids:
                     message["reply_to_voice_turn_ids"] = list(persisted.reply_to_voice_turn_ids)
                 if persisted.reflection is not None:
@@ -18309,8 +18371,6 @@ class AssistantVoiceArchiver(FrameProcessor):
         self._expected = False
         self._playout_generation: Callable[[], str] | None = None
         self._playout: _LiveAnswerPlayout | None = None
-        #: Streamed playouts that finished transport output before `_bind()` supplied turn_id.
-        self._deferred_playout_ends: OrderedDict[str, tuple[_LiveAnswerPlayout, bool]] = OrderedDict()
         self._live_speaking_active: dict[str, dict[str, object]] = {}
         #: Who each voice still to be heard belongs to, by the frame that starts it, and the
         #: start the output has reached.
@@ -18602,11 +18662,9 @@ class AssistantVoiceArchiver(FrameProcessor):
         if live is None:
             return
         self._playout = None
-        if live.turn_id is None and live.execution_id is not None and completed:
-            self._deferred_playout_ends[live.execution_id] = (live, completed)
-            while len(self._deferred_playout_ends) > _STREAM_PLAYOUTS_KEPT:
-                self._deferred_playout_ends.popitem(last=False)
-            return
+        # Always emit `answer_playout:end` at the true transport boundary so the client
+        # samples RTP stats immediately (even if a streamed reply's turn_id binds slightly
+        # later via `_bind()` + `transcript` carrying the same `stream_id`/`execution_id`).
         await self.push_frame(OutputTransportMessageUrgentFrame(message={
             **live.message("end"),
             "completed": completed,
@@ -18625,6 +18683,15 @@ class AssistantVoiceArchiver(FrameProcessor):
     @property
     def on_air_execution(self) -> str | None:
         return self._on_air_execution
+
+    @property
+    def playout_in_progress(self) -> bool:
+        """True only while synthesized reply audio is actively playing on transport output."""
+        return bool(
+            self._playout is not None
+            or self._transport_tts_start is not None
+            or self._playing_stream is not None
+        )
 
     def preempt_audio(self, *handoff: str) -> None:
         """Silence late PCM while the interruption travels through the worker."""
@@ -18729,15 +18796,6 @@ class AssistantVoiceArchiver(FrameProcessor):
             live_identity["id"] = frame.turn_id
         if self._playout is not None and self._playout.execution_id == frame.execution_id:
             self._playout.turn_id = frame.turn_id
-        deferred_end = self._deferred_playout_ends.pop(frame.execution_id, None)
-        if deferred_end is not None:
-            parked_playout, parked_completed = deferred_end
-            parked_playout.turn_id = frame.turn_id
-            await self.push_frame(OutputTransportMessageUrgentFrame(message={
-                **parked_playout.message("end"),
-                "completed": parked_completed and frame.interrupted_reason is None,
-                "audio_ms": round(parked_playout.source_samples * 1_000 / parked_playout.sample_rate),
-            }))
         for execution in executions:
             if execution.execution_id != frame.execution_id:
                 continue
@@ -18987,7 +19045,6 @@ class AssistantVoiceArchiver(FrameProcessor):
             cancelled = cancelled or awaiting[0].execution
         if self._playout is not None and self._playout.execution_id == execution_id:
             await self._finish_playout(completed=False)
-        self._deferred_playout_ends.pop(execution_id, None)
         if (
             execution_id in self._pending_transcripts
             and execution_id not in self._flush_tasks
@@ -23942,6 +23999,7 @@ async def run_bot(
             audio_claim=claim if voiced else None,
             synthesis_id=execution_id if voiced else None,
             client_turn_id=boundary_ids[0] if len(boundary_ids) == 1 else None,
+            answers_turn_id=promoted.answers_turn_id,
             reply_to_voice_turn_ids=boundary_ids,
             presentation_seq=promoted.presentation_seq,
             reflection=attached_reflection,
@@ -24269,6 +24327,7 @@ async def run_bot(
             text=canonical_text,
             language=canonical_language,
             client_turn_id=boundary_ids[0] if len(boundary_ids) == 1 else None,
+            answers_turn_id=explicit,
             reply_to_voice_turn_ids=boundary_ids,
             audio_claim=(
                 assistant_reply_generations.get(turn_id, ((), ""))[1]
@@ -30688,7 +30747,7 @@ async def run_bot(
             or held_typed_entries
             or held_typed_dispatch_tasks
             or assistant_voice_archiver.answer_pending
-            or assistant_voice_archiver.on_air_execution is not None
+            or assistant_voice_archiver.playout_in_progress
         )
 
     async def _watch_peer_idle() -> None:

@@ -143,9 +143,18 @@ def test_latched_click_to_talk_keeps_recording_across_tab_hide_and_stitches_mult
     shas = cast(list[str], req["segment_sha256s"])
     for idx in range(total):
         assert shas[idx] == hashlib.sha256(staged[idx]).hexdigest()
-    # Every segment is non-empty even-byte 16 kHz PCM; segments 0..total-2 are exact 0.25s = 4000 samples = 8000 bytes!
+    # Every segment is non-empty even-byte 16 kHz PCM.
+    # For MSTP (16 kHz native), segments 0..total-2 are exact 4000 samples (8000 bytes).
+    # For worklet (48 kHz -> 16 kHz continuous PcmResampler without mid-recording flush),
+    # segment 0 trails by the FIR filter lookahead (17 samples -> 3983 samples = 7966 bytes)
+    # and segments 1..total-2 emit exact 4000 samples (8000 bytes) with zero seam resets!
     for idx in range(total - 1):
-        assert len(staged[idx]) == 4000 * 2
+        assert len(staged[idx]) > 0
+        assert len(staged[idx]) % 2 == 0
+        if kind == "mstp" or idx > 0:
+            assert len(staged[idx]) == 4000 * 2
+        else:
+            assert 3950 * 2 <= len(staged[idx]) <= 4000 * 2
 
 
 def test_visual_only_cover_keeps_hands_free_and_playback_alive_until_actual_lock(
@@ -171,14 +180,20 @@ def test_visual_only_cover_keeps_hands_free_and_playback_alive_until_actual_lock
     # Hidden visual cover still prevents false visible-transcript view acknowledgement.
     assert app.page.evaluate("() => transcriptInView()") is False
 
-    # Actual lock while already visually covered must remove visual-only and tear down mic + hands-free.
+    # Actual lock while already visually covered must remove visual-only, tear down mic + hands-free,
+    # immediately silence/pause live playback, and depart the hidden peer.
     app.page.evaluate(
         """() => {
+            speakerOverride = true;
+            applySpeaker();
             document.documentElement.classList.remove("therapy-visual-only");
             document.dispatchEvent(new CustomEvent("therapy:covered", { detail: { visualOnly: false } }));
         }"""
     )
-    app.page.wait_for_function("() => micTrack === null && pushToTalk === true", timeout=4000)
+    app.page.wait_for_function(
+        "() => micTrack === null && pushToTalk === true && botAudio.muted === true && botAudio.paused === true && peerConnectionId === null",
+        timeout=6000,
+    )
 
 
 def test_idle_disconnect_from_server_does_not_reconnect_loop(app: AppHarness) -> None:
@@ -233,31 +248,67 @@ def test_pure_text_primes_playback_and_hidden_audible_start_controls_answer_show
     shown_ids = [m.get("landing_id") for m in app.sent() if m.get("type") == "answer_shown"]
     assert "land-muted" not in shown_ids
 
-    # Now unmute with a live audible reply: answer_shown MUST be sent while hidden!
+    # Now unmute and test REAL production event order:
+    # 1) Turn 90 is currently sounding, while Turn 92 has only started (not sounding yet):
+    #    Turn 90's audio MUST NOT spoof Turn 92's hidden answer_shown!
+    # 2) Once Turn 92 becomes sounding with flat energy (silent RTP), STILL no ack.
+    # 3) Once Turn 92's inbound-rtp audio energy rises, answer_shown MUST fire while hidden!
     app.page.evaluate(
         """() => {
             speakerOverride = true;
             applySpeaker();
-            // Simulate active audible downlink for turn 92 (verified via liveAudibleStarted).
-            liveAudibleStarted.add("test-session:gen-1:92");
+            let paused = false;
+            Object.defineProperty(botAudio, 'paused', {configurable: true, get: () => paused});
+            window.__rtpSamples = 24000;
+            window.__rtpEnergy = 0.5;
+            __rtc.latest().getStats = async () => new Map([
+                ['media', {id: 'media', type: 'inbound-rtp', kind: 'audio', codecId: 'codec',
+                    totalSamplesReceived: window.__rtpSamples, concealedSamples: 0,
+                    totalAudioEnergy: window.__rtpEnergy}],
+                ['codec', {type: 'codec', clockRate: 48000}],
+            ]);
         }"""
     )
     app.receive({
-        "type": "transcript",
-        "role": "assistant",
-        "id": 92,
-        "session_id": session_id,
-        "text": "Audible hidden reply",
-        "language": "en",
-        "owner_generation": "gen-1",
+        "type": "answer_playout", "phase": "start", "session_id": session_id,
+        "answer_turn_id": 90, "owner_generation": "gen-1",
     })
     app.receive({
-        "type": "answer_landed",
-        "landing_id": "land-audible",
-        "session_id": session_id,
-        "assistant_turn_ids": [92],
-        "client_turn_ids": [cid],
+        "type": "reply_speaking", "phase": "sounding", "session_id": session_id,
+        "id": 90, "execution_id": "exec-90", "owner_generation": "gen-1",
     })
+    app.receive({
+        "type": "answer_playout", "phase": "start", "session_id": session_id,
+        "answer_turn_id": 92, "owner_generation": "gen-1",
+    })
+    app.receive({
+        "type": "transcript", "role": "assistant", "id": 92,
+        "session_id": session_id, "text": "Audible hidden reply",
+        "language": "en", "owner_generation": "gen-1",
+    })
+    # Preceding reply 90 has rising energy, but 92 is NOT sounding yet -> land-preceding MUST NOT ack!
+    app.page.evaluate("() => { window.__rtpSamples = 30000; window.__rtpEnergy = 0.9; }")
+    app.receive({
+        "type": "answer_landed", "landing_id": "land-preceding", "session_id": session_id,
+        "assistant_turn_ids": [92], "client_turn_ids": [cid],
+    })
+    app.page.wait_for_timeout(450)
+    assert "land-preceding" not in [m.get("landing_id") for m in app.sent() if m.get("type") == "answer_shown"]
+
+    # Now turn 92 becomes the sounding reply, first with flat energy (no ack), then rising energy (acks!).
+    app.receive({
+        "type": "reply_speaking", "phase": "sounding", "session_id": session_id,
+        "id": 92, "execution_id": "exec-92", "owner_generation": "gen-1",
+    })
+    app.page.evaluate("() => { window.__rtpSamples = 36000; }")  # flat energy: still silent!
+    app.receive({
+        "type": "answer_landed", "landing_id": "land-audible", "session_id": session_id,
+        "assistant_turn_ids": [92], "client_turn_ids": [cid],
+    })
+    app.page.wait_for_timeout(350)
+    assert "land-audible" not in [m.get("landing_id") for m in app.sent() if m.get("type") == "answer_shown"]
+
+    app.page.evaluate("() => { window.__rtpSamples = 42000; window.__rtpEnergy = 1.4; }")
     waited = 0
     while "land-audible" not in [m.get("landing_id") for m in app.sent() if m.get("type") == "answer_shown"] and waited < 3000:
         app.page.wait_for_timeout(100)
@@ -428,6 +479,153 @@ def test_owed_archived_reply_autoplays_when_live_missed_and_skips_unowed_turns(a
         waited += 100
     assert any("/turns/202/audio" in u for u in played_audio_urls), "owed reply must fetch & play archived WAV"
     assert "land-owed-archived" in [m.get("landing_id") for m in app.sent() if m.get("type") == "answer_shown"]
+    # Wait briefly and verify turn 202 was fetched & played ONCE (never double-played).
+    app.page.wait_for_timeout(400)
+    assert sum(1 for u in played_audio_urls if "/turns/202/audio" in u) == 1, (
+        f"owed archived reply played more than once: {played_audio_urls}"
+    )
+
+
+def test_v113_server_without_segment_capability_does_not_roll_over_or_post_segments(
+    app: AppHarness,
+) -> None:
+    """Rollback safety: a server that omits voice_segment_upload_v1 disables rollover cleanly."""
+    app.page.add_init_script("window.__therapyManualSegmentSeconds = 0.2;")
+    app.reopen()
+    segment_requests: list[str] = []
+    app.page.route(
+        "**/api/sessions/*/voice-segments/**",
+        lambda route: (segment_requests.append(route.request.url), route.fulfill(status=404, body="{}")),
+    )
+    app.start_conversation()
+    app.open_channel()
+    app.drive("connected")
+    observe_native_capture(app)
+    app.receive({
+        "type": "session",
+        "session_id": "test-session",
+        "resumed": False,
+        "persona": "luna",
+        "turns": [],
+        "voice_intakes": [],
+        "owner_generation": "gen-1",
+        "capabilities": ["voice_turn_upload_v1"],  # NO voice_segment_upload_v1!
+    })
+    app.page.wait_for_function("() => openSessionId === 'test-session'", timeout=6000)
+
+    app.page.locator("#mic").click()
+    wait_for_capture_progress(app, nonzero=True)
+    app.page.wait_for_timeout(600)
+    app.page.locator("#mic").click()
+    app.page.wait_for_timeout(400)
+    assert segment_requests == [], f"must not call /voice-segments without capability: {segment_requests}"
+
+
+def test_409_missing_segment_recovers_from_idb_and_finalizes_on_retry(app: AppHarness) -> None:
+    """If finalize answers 409 missing_segments, the client restores PCM from IDB, re-uploads, and succeeds."""
+    app.page.add_init_script("window.__therapyManualSegmentSeconds = 0.25;")
+    app.reopen()
+
+    staged: dict[int, bytes] = {}
+    upload_counts: dict[int, int] = {}
+    finalize_attempts = 0
+    accepted: list[dict[str, object]] = []
+
+    def handle_segment(route: Route) -> None:
+        nonlocal finalize_attempts
+        url = route.request.url
+        if url.endswith("/finalize"):
+            finalize_attempts += 1
+            body = cast(dict[str, object], json.loads(route.request.post_data or "{}"))
+            if finalize_attempts == 1:
+                # Simulate server restart/loss of segment 0 after initial 202 stage!
+                staged.pop(0, None)
+                route.fulfill(
+                    status=409,
+                    content_type="application/json",
+                    body=json.dumps({"detail": "missing_segments", "missing_segments": [0]}),
+                )
+                return
+            accepted.append(body)
+            total = cast(int, body["total_segments"])
+            stitched = b"".join(staged[i] for i in range(total))
+            route.fulfill(
+                status=202,
+                content_type="application/json",
+                body=json.dumps({
+                    "status": "accepted",
+                    "session_id": "test-session",
+                    "turn_id": body["turn_id"],
+                    "sample_count": len(stitched) // 2,
+                    "sha256": hashlib.sha256(stitched).hexdigest(),
+                }),
+            )
+            return
+        match = re.search(r"/voice-segments/[^/]+/(\d+)$", url)
+        assert match is not None
+        idx = int(match.group(1))
+        raw = route.request.post_data_buffer or b""
+        staged[idx] = raw
+        upload_counts[idx] = upload_counts.get(idx, 0) + 1
+        route.fulfill(
+            status=202,
+            content_type="application/json",
+            body=json.dumps({
+                "status": "staged",
+                "segment_index": idx,
+                "sha256": hashlib.sha256(raw).hexdigest(),
+                "bytes": len(raw),
+            }),
+        )
+
+    app.page.route("**/api/sessions/*/voice-segments/**", handle_segment)
+    _live_conversation(app)
+
+    mic = app.page.locator("#mic")
+    mic.click()
+    wait_for_capture_progress(app, nonzero=True)
+    waited = 0
+    while len(staged) < 2 and waited < 6000:
+        app.page.wait_for_timeout(150)
+        waited += 150
+    assert len(staged) >= 2
+    mic.click()
+
+    waited = 0
+    while not accepted and waited < 8000:
+        app.page.wait_for_timeout(150)
+        waited += 150
+    assert finalize_attempts >= 2
+    assert len(accepted) == 1
+    assert upload_counts.get(0, 0) >= 2, "segment 0 must be re-uploaded from IDB after 409 missing_segments"
+
+
+def test_media_session_play_clears_pause_silence(app: AppHarness) -> None:
+    """MediaSession pause mutes live reply, and MediaSession play restores sound cleanly."""
+    app.page.add_init_script(
+        """(() => {
+            const handlers = {};
+            window.__mediaHandlers = handlers;
+            Object.defineProperty(navigator, "mediaSession", {
+                configurable: true,
+                value: {
+                    metadata: null,
+                    playbackState: "none",
+                    setActionHandler(action, fn) { handlers[action] = fn; },
+                },
+            });
+        })()"""
+    )
+    app.reopen()
+    _live_conversation(app)
+    app.page.evaluate("() => { speakerOverride = true; applySpeaker(); syncMediaSessionState(); }")
+    assert app.page.evaluate("() => botAudio.muted") is False
+
+    app.page.evaluate("() => window.__mediaHandlers.pause?.()")
+    assert app.page.evaluate("() => botAudio.muted") is True
+
+    app.page.evaluate("() => window.__mediaHandlers.play?.()")
+    assert app.page.evaluate("() => botAudio.muted") is False
 
 
 @pytest.mark.parametrize("width", [320, 390])

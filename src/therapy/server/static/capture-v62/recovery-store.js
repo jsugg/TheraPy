@@ -180,14 +180,22 @@ export function canRetryDraft(record) {
 
 function resendableDraft(record) {
   if (record.effect.memoryOnly === true || !canRetryDraft(record)) return false;
+  if (record.effect.segmentCount > 0) return true;
   try { return retryDraftPcm(record.effect)?.some(sample => sample !== 0) === true; }
   catch { return false; }
 }
+
+const SEGMENT_KEY_PREFIX = "seg:";
 
 async function removeCheckpoint(id, checkpoints, audio) {
   const keys = await resultOf(audio.index("turn").getAllKeys(id));
   for (const key of keys) audio.delete(key);
   checkpoints.delete(id);
+}
+
+async function removeStagedSegments(id, audio) {
+  const keys = await resultOf(audio.index("turn").getAllKeys(SEGMENT_KEY_PREFIX + id));
+  for (const key of keys) audio.delete(key);
 }
 
 export class RecoveryStore {
@@ -730,6 +738,7 @@ export class RecoveryStore {
         publications.delete(id);
         revocations.put({id, revokedAt: Date.now()});
         await removeCheckpoint(id, checkpoints, audio);
+        await removeStagedSegments(id, audio);
         return originals;
       });
       if (!deleted) return false;
@@ -787,6 +796,7 @@ export class RecoveryStore {
         publications.delete(id);
         revocations.put({id, revokedAt: Date.now()});
         await removeCheckpoint(id, checkpoints, audio);
+        await removeStagedSegments(id, audio);
         return recovery?.intent?.turnId === id ? recovery.ids : [];
       });
       if (accepted === "revoked") { this.#releaseOwners([id]);return false; }
@@ -876,6 +886,7 @@ export class RecoveryStore {
       const ownId = delivery && record.ids.length === 1 ? record.id : null;
       const onset = ownId ? record.onset ?? record.effect.onset ?? saved?.onset : undefined;
       const captureMode = record.ids.length === 1 ? record.captureMode ?? record.effect.captureMode ?? saved?.captureMode : undefined;
+      const segmentCount = record.ids.length === 1 && record.effect.segmentCount > 0 ? record.effect.segmentCount : undefined;
       const digest = await pcmDigest(pcm);
       if (this.#closed || record.ids.some(id => this.#revoked.has(id))) return null;
       if (memoryOnly) {
@@ -886,6 +897,7 @@ export class RecoveryStore {
         record.intent = {turnId, recoveryId: id, owner: record.owner, session: record.session ?? destination,
           persona: record.persona, accountId: record.accountId,
           rate: CAPTURE_RATE, pcm, digest, createdAt: Date.now(), explicit: true, memoryOnly: true,
+          ...(segmentCount ? {segmentCount} : {}),
           ...(onset ? {onset} : {}), ...(captureMode ? {captureMode} : {})};
         return record.intent;
       }
@@ -909,6 +921,7 @@ export class RecoveryStore {
         const intent = {turnId, recoveryId: id, owner: current.owner, session: current.session ?? destination,
           persona: current.persona, accountId: current.accountId,
           rate: CAPTURE_RATE, pcm, digest, createdAt: Date.now(), explicit: true,
+          ...(segmentCount ? {segmentCount} : {}),
           ...(onset ? {onset} : {}), ...(captureMode ? {captureMode} : {})};
         const pinned = {...current, intent};
         records.put(pinned);
@@ -1033,8 +1046,84 @@ export class RecoveryStore {
       revocations.put({id, revokedAt: Date.now()});
       publications.delete(id);
     }
-    await Promise.all([...affected].map(id => removeCheckpoint(id, checkpoints, audio)));
+    await Promise.all([...affected].map(async id => {
+      await removeCheckpoint(id, checkpoints, audio);
+      await removeStagedSegments(id, audio);
+    }));
     return [...affected];
+  }
+
+  async stageSegment(groupId, segmentIndex, pcm, sha256) {
+    const database = this.#database;
+    if (!database || this.#closed || typeof groupId !== "string" || !groupId
+      || !Number.isSafeInteger(segmentIndex) || segmentIndex < 0) return false;
+    try {
+      await transaction(database, "readwrite", async (_records, _revocations, _checkpoints, audio) => {
+        audio.put({
+          id: SEGMENT_KEY_PREFIX + groupId,
+          first: segmentIndex,
+          pcm: pcm instanceof Int16Array ? pcm.slice() : null,
+          sha256,
+          uploaded: false,
+        });
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async markSegmentUploaded(groupId, segmentIndex, sha256) {
+    const database = this.#database;
+    if (!database || this.#closed || typeof groupId !== "string" || !groupId) return false;
+    try {
+      await transaction(database, "readwrite", async (_records, _revocations, _checkpoints, audio) => {
+        const existing = await resultOf(audio.get([SEGMENT_KEY_PREFIX + groupId, segmentIndex]));
+        audio.put({
+          id: SEGMENT_KEY_PREFIX + groupId,
+          first: segmentIndex,
+          pcm: existing?.pcm ?? null,
+          sha256,
+          uploaded: true,
+        });
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async readStagedSegments(groupId) {
+    const database = this.#database;
+    if (!database || this.#closed || typeof groupId !== "string" || !groupId) return [];
+    try {
+      const rows = await transaction(database, "readonly", async (_records, _revocations, _checkpoints, audio) =>
+        resultOf(audio.index("turn").getAll(SEGMENT_KEY_PREFIX + groupId)),
+      );
+      return rows
+        .map(row => ({
+          segmentIndex: row.first,
+          sha256: row.sha256,
+          uploaded: row.uploaded === true,
+          pcm: row.pcm instanceof Int16Array ? row.pcm : null,
+        }))
+        .sort((a, b) => a.segmentIndex - b.segmentIndex);
+    } catch {
+      return [];
+    }
+  }
+
+  async clearStagedSegments(groupId) {
+    const database = this.#database;
+    if (!database || this.#closed || typeof groupId !== "string" || !groupId) return false;
+    try {
+      await transaction(database, "readwrite", async (_records, _revocations, _checkpoints, audio) => {
+        await removeStagedSegments(groupId, audio);
+      });
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   close() {
