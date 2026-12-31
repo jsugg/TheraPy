@@ -23,6 +23,8 @@ turn that failed to record — visible, and theirs to retry — never as silence
 from __future__ import annotations
 
 import json
+import subprocess
+from pathlib import Path
 from typing import cast
 
 import pytest
@@ -392,6 +394,14 @@ _STALL_PAGE_AFTER_RENDER_ATTACH = """(() => {
         return result;
     };
 })();"""
+
+
+def test_cold_worklet_clock_sampling() -> None:
+    runner = Path(__file__).with_name("capture_cold_worklet_page_stall.mjs")
+    result = subprocess.run(
+        ["node", "--test", str(runner)], capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_a_cold_hold_sends_its_buffered_opening_after_a_page_stall(app: AppHarness) -> None:

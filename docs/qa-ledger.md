@@ -2,6 +2,26 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-31 · An installed update could go unnoticed
+
+Closing the last window can activate a waiting service worker. On reopen the page already matched the worker, so neither the Refresh notice nor its menu entry appeared. The new shell now confirms the installation once after unlock.
+
+In `test_pwa_launch_notice.py`, Chromium and WebKit open the installed app across two releases. Check the visible Refresh action while the update waits, close without tapping it, then verify the new shell and one confirmation on reopen. An unchanged launch stays quiet. Run this check at the start of browser CI.
+
+## 2026-12-31 — A complete first hold could stay in drafts
+
+The owner reported an intermittent unsent first recording. The original turn had no timing trace. We reproduced one cause on the AudioWorklet path. A 6 ms pause between clock reads at microphone attachment or first-frame receipt made a complete hold look late. The page saved it as a `late_source` draft.
+
+In `test_cold_worklet_clock_sampling`, interrupt each clock read pair separately. Verify that every buffered sample reaches the wire in order. Then delay the microphone itself by 120 ms or step the wall clock. Both must keep a draft and send no audio. In review, distinguish a stalled page from a late microphone by checking the saved opening and the send outcome together.
+
+## 2026-12-31: Concurrent DataChannel `on_app_message` tasks reordered `audio_turn` frames across auth admission awaits
+
+Pipecat's `SmallWebRTCTransport` dispatches every incoming DataChannel `on_app_message` in its own concurrent `asyncio.create_task`. In `src/therapy/integrations/pipecat/pipeline.py`, `_on_app_message` / `_dispatch_app_message` had no per-peer FIFO ingress serialization around the single `HeldTurnBuffer`, while `audio_turn` `begin` and `end` (and `client_ready`) awaited `run_in_thread(admission, ...)` under `THERAPY_AUTH=required` and `chunk` skipped admission and mutated `held_turn` synchronously. On production (`THERAPY_AUTH=required`, `THERAPY_VOICE_STREAM_V2=0`), overlapping hands-free turns let a subsequent `begin` overtake the previous turn's `end` during `await admission`, wiping `held_turn` and rejecting turns as `incomplete` (or, if `B.chunk` landed before `A.end` resumed, storing B's PCM under A's `client_turn_id` and rejecting B as `empty`).
+
+Fixed in `src/therapy/integrations/pipecat/pipeline.py`: added a per-connection `app_message_ingress_lock` around `client_ready` and `audio_turn` ingress (covering admission, `record_capture_onset`, and `held_turn` mutations through `held_turn.detach()`, then releasing immediately before post-detach DB/ACK awaits so `test_a_suspended_turn_end_cannot_consume_the_next_turn` stays deadlock-free) and added `turn_id` verification on `HeldTurnBuffer.begin/add_chunk/note_end_seq` so mismatched turn IDs are refused as `incomplete` instead of cross-binding PCM. Covered by `tests/suites/integration/test_voice_production_parity.py` (concurrent `asyncio.create_task` dispatch across `THERAPY_AUTH=required` and `THERAPY_VOICE_STREAM_V2=0` & `=1`, holding `begin`, `onset`, `end_before_chunk`, `end_after_chunk`, and `client_ready` admission with equal-length distinct PCM and strict original ACK ordering, plus authenticated buffered HTTP + WS parity) and mechanically enforced before CI via `tests/scripts/pre_push_voice_gate.py` in `.githooks/pre-push` (`make test-voice-parity`).
+
+In review, never validate voice ingress changes solely with sequential `await handler(...)` calls or `THERAPY_AUTH=off`; exercise concurrent `asyncio.create_task` delivery under `THERAPY_AUTH=required` and both `THERAPY_VOICE_STREAM_V2=0` and `1` with distinct equal-length PCM and strict ACK ordering before pushing to CI or staging.
+
 ## 2026-12-30: A safety follow-up arriving during a same-session refresh rendered twice
 
 When `readConversation(sessionId)` refreshed an already-open conversation in `capture-v62/app.js`, `resetTranscript(true)` restored `openSessionId` before `await readSessionTail(...)` resolved. Any background follow-up reconciled while that request was in flight (`reconcileCanonicalVoiceTurns`) was already in `#chat`, and `readConversation` appended every row in `detail.turns` unconditionally, leaving two visible copies of the safety message (and two attached support strips in Care).

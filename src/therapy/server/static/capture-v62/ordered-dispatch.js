@@ -573,6 +573,11 @@ export class OrderedDispatch {
     return true;
   }
 
+  blocksRecovery(id) {
+    const row = this.#rows.get(id);
+    return Boolean(row?.handedOver && this.#eligible(row) && this.#hasPrior(row, true));
+  }
+
   blockedByPrior({id}) {
     const row = this.#rows.get(id);
     const active = this.#slot?.row;
@@ -603,12 +608,12 @@ export class OrderedDispatch {
   ack(reply, lease) {
     const slot = this.#slot;
     if (reply?.type !== "audio_turn_ack") return false;
-    const emptyClosureAck = reply.status === "rejected" && reply.reason !== "incomplete";
-    if (emptyClosureAck && this.#expiredClosures.get(reply.turn_id) === lease) {
+    if (reply.status === "rejected" && this.#expiredClosures.get(reply.turn_id) === lease) {
       this.#expiredClosures.delete(reply.turn_id);
       return true;
     }
-    if (slot?.phase === "awaiting-empty" && slot.lease === lease && slot.row.id === reply.turn_id && emptyClosureAck) {
+    if (slot?.phase === "awaiting-empty" && slot.lease === lease && slot.row.id === reply.turn_id
+      && reply.status === "rejected") {
       this.#slot = null;
       this.pump();
       return true;
@@ -694,8 +699,9 @@ export class OrderedDispatch {
     return Boolean(row.session && this.#eligible(row) && !this.#hasPrior(row));
   }
 
-  #hasPrior(row) {
+  #hasPrior(row, publishedOnly = false) {
     return [...this.#rows.values()].some(prior => prior.ordinal < row.ordinal && !prior.failed && !prior.passed
+      && (!publishedOnly || prior.intent && !prior.intent.manualOnly)
       && !(row.legacy && prior.legacy)
       && (prior.session === row.session || prior.session === null && prior.owner === row.owner));
   }
@@ -853,7 +859,8 @@ export class OrderedDispatch {
         continue;
       }
       if (slot) {
-        if (slot.row.settled || slot.row.handedOver || replay && replay !== slot.row && !replay.passed) {
+        if (slot.row.settled || slot.row.handedOver || replay && replay !== slot.row && !replay.passed
+          || replay && replay !== slot.row && slot.row.intent && !slot.row.posting && !slot.row.streamActive) {
           if (this.#send(frame(slot.row, "end", 1), slot.lease)) {
             slot.phase = "awaiting-empty";
             slot.waitedFor = replay?.id;

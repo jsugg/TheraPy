@@ -9,6 +9,11 @@ from pathlib import Path
 from playwright._impl._driver import compute_driver_executable
 
 _HELD_RECONNECT = "a manual hold replayed on a replacement peer while still held stays live"
+_REQUIRED_CASES = (
+    _HELD_RECONNECT,
+    "rejected/incomplete on an awaiting-empty POST closure releases the slot for the next turn",
+    "same-lease retry after incomplete PCM and 503 fallback recovers both turns byte-exact",
+)
 
 
 def _run_dispatch(*options: str) -> None:
@@ -25,8 +30,9 @@ def _run_dispatch(*options: str) -> None:
     # Node exits successfully even when a name filter selects no test.
     if result.returncode:
         raise AssertionError(result.stdout + result.stderr)
-    if not re.search(rf"^ok [0-9]+ - {_HELD_RECONNECT}$", result.stdout, re.MULTILINE):
-        raise AssertionError(f"{_HELD_RECONNECT} did not pass\n{result.stdout}")
+    for case in _REQUIRED_CASES:
+        if not re.search(rf"^ok [0-9]+ - {re.escape(case)}$", result.stdout, re.MULTILINE):
+            raise AssertionError(f"{case} did not pass\n{result.stdout}")
 
 
 def test_ordered_dispatch_preserves_capture_mode_on_voice_upload() -> None:
@@ -34,4 +40,5 @@ def test_ordered_dispatch_preserves_capture_mode_on_voice_upload() -> None:
 
 
 if __name__ == "__main__":
-    _run_dispatch(f"--test-name-pattern=^{_HELD_RECONNECT}$")
+    pattern = "|".join(re.escape(case) for case in _REQUIRED_CASES)
+    _run_dispatch(f"--test-name-pattern=^({pattern})$")

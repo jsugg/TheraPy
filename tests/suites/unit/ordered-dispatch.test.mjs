@@ -710,3 +710,109 @@ test("only a pending live manual recording renews the handoff on its original pe
   tick();
   assert.equal(renewals().length, limit);
 });
+
+test("rejected/incomplete on an awaiting-empty POST closure releases the slot for the next turn", async () => {
+  const dc = [];
+  const states = [];
+  const lease = "lease-1";
+  const channel = {readyState: "open", bufferedAmount: 0, send: text => dc.push(JSON.parse(text))};
+  const dispatch = new OrderedDispatch({onState: state => states.push(state), post: async () => true});
+  assert.equal(dispatch.join({v62: [], legacy: []}), true);
+  dispatch.setPeer({...route, lease, channel});
+  dispatch.allowPosts(lease);
+  const turnA = {...intent("hands_free"), id: "turn-a"};
+  const turnB = {...intent("manual"), id: "turn-b"};
+  assert.equal(dispatch.reserve(turnA), true);
+  dispatch.released(turnA.id);
+  assert.equal(dispatch.publish(turnA), true);
+  await tick();
+  assert.equal(dc.at(-1).phase, "end");
+  assert.equal(dc.at(-1).posted, true);
+  assert.equal(
+    dispatch.ack({type: "audio_turn_ack", turn_id: turnA.id, status: "rejected", reason: "incomplete"}, lease),
+    true,
+  );
+  assert.equal(dispatch.reserve(turnB), true);
+  dispatch.released(turnB.id);
+  assert.equal(dispatch.publish(turnB), true);
+  await tick();
+  assert.deepEqual(states.filter(s => s.type === "accepted").map(s => s.id), [turnA.id, turnB.id]);
+});
+
+test("same-lease retry after incomplete PCM and 503 fallback recovers both turns byte-exact", async () => {
+  const dc = [];
+  const states = [];
+  const lease = "lease-1";
+  const channel = {readyState: "open", bufferedAmount: 0, send: text => dc.push(JSON.parse(text))};
+  const dispatch = new OrderedDispatch({onState: state => states.push(state), post: async () => false});
+  assert.equal(dispatch.join({v62: [], legacy: []}), true);
+  dispatch.setPeer({...route, lease, channel});
+  dispatch.allowPosts(lease);
+  const pcmA = Int16Array.from({length: 13056}, (_, i) => i + 1);
+  const pcmB = Int16Array.from({length: 13056}, (_, i) => -(i + 1));
+  const digestOf = pcm => createHash("sha256").update(Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength)).digest("hex");
+  const turnA = {...route, id: "turn-a", pcm: pcmA, digest: digestOf(pcmA), rate: 16000, captureMode: "hands_free"};
+  const turnB = {...route, id: "turn-b", pcm: pcmB, digest: digestOf(pcmB), rate: 16000, captureMode: "manual"};
+  const durable = turn => ({
+    type: "audio_turn_ack", turn_id: turn.id, session_id: turn.session, status: "accepted", acceptance: "durable_audio",
+  });
+  const pcmOf = frames => Buffer.concat(
+    frames.filter(f => f.phase === "chunk").map(f => Buffer.from(f.pcm, "base64")),
+  );
+
+  assert.equal(dispatch.reserve(turnA), true);
+  dispatch.released(turnA.id);
+  assert.equal(dispatch.publish(turnA), true);
+  await tick();
+  assert.equal(dispatch.reserve(turnB), true);
+  dispatch.released(turnB.id);
+  assert.equal(dispatch.publish(turnB), false);
+  assert.equal(dc.at(-1).turn_id, turnB.id);
+  assert.equal(dc.at(-1).phase, "begin");
+
+  assert.equal(
+    dispatch.ack({type: "audio_turn_ack", turn_id: turnA.id, status: "rejected", reason: "incomplete"}, lease),
+    false,
+  );
+  assert.equal(dispatch.letOthersPass(turnA.id), true);
+  assert.equal(dispatch.retry(turnA.id), true);
+  await tick();
+  assert.equal(dispatch.publish(turnB), true);
+  await tick();
+
+  // Turn B's POST returned 503 while Turn A waits to replay: B must close its empty opening so A can retry.
+  assert.equal(dc.at(-1).turn_id, turnB.id);
+  assert.equal(dc.at(-1).phase, "end");
+  assert.equal(dc.at(-1).seq, 1);
+  const beforeReplay = dc.length;
+  assert.equal(
+    dispatch.ack({type: "audio_turn_ack", turn_id: turnB.id, status: "rejected", reason: "empty"}, lease),
+    true,
+  );
+  const replayA = dc.slice(beforeReplay).filter(f => f.turn_id === turnA.id);
+  assert.deepEqual(replayA.map(f => f.phase), ["begin", "chunk", "chunk", "chunk", "end"]);
+  assert.deepEqual(pcmOf(replayA), Buffer.from(pcmA.buffer));
+  assert.equal(dispatch.ack(durable(turnA), lease), true);
+  const sentB = dc.slice(beforeReplay).filter(f => f.turn_id === turnB.id);
+  assert.deepEqual(sentB.map(f => f.phase), ["begin", "chunk", "chunk", "chunk", "end"]);
+  assert.deepEqual(pcmOf(sentB), Buffer.from(pcmB.buffer));
+  assert.equal(dispatch.ack(durable(turnB), lease), true);
+  assert.deepEqual(states.filter(s => s.type === "accepted").map(s => s.id), [turnA.id, turnB.id]);
+});
+
+test("a released draft waits for the same conversation's streaming receipt", async () => {
+  const h = await streaming();
+  try {
+    h.say({type: "turn_progress", turn_id: h.staged.id, acked_samples: 0});
+    await h.release();
+    for (const [id, session] of [["B", streamRoute.session], ["C", "b".repeat(32)]]) {
+      h.dispatch.reserve({...streamRoute, id, session, live: false});
+      assert.equal(h.dispatch.handOver(id), true);
+    }
+    assert.equal(h.dispatch.blocksRecovery("B"), true);
+    assert.equal(h.dispatch.blocksRecovery("C"), false);
+    h.say({type: "audio_turn_ack", turn_id: h.staged.id, status: "accepted",
+      acceptance: "durable_audio", session_id: streamRoute.session});
+    assert.equal(h.dispatch.blocksRecovery("B"), false);
+  } finally { h.stop(); }
+});

@@ -30,6 +30,7 @@
   let legacyControllerUpdateNeeded = false;
   let explicitReload = false;
   let notice;
+  let checkedInstalledUpdate = false;
   const announced = new Set();
   const guards = new Set();
 
@@ -106,7 +107,7 @@
     });
 
     if (!visible()) markHidden();
-    void queryController();
+    void queryController().then(offerUpdate);
     void registerWorker().catch(() => {});
   }
 
@@ -376,8 +377,25 @@
     }
   }
 
+  async function announceInstalledUpdate() {
+    if (checkedInstalledUpdate || !hadController || !pageShellVersion || blocked()) return;
+    checkedInstalledUpdate = true;
+    try {
+      if (!await caches.has(pageShellVersion)) return;
+      const cache = await caches.open(pageShellVersion);
+      if (!await cache.delete("/.therapy-updated")) return;
+    } catch {
+      return;
+    }
+    feedback("updateApplied", "app-updated");
+  }
+
   function offerUpdate() {
-    if (!isAvailable() || !visible() || wake || reloading || !window.Toast || !window.I18n) return;
+    if (!visible() || wake || reloading || !window.Toast || !window.I18n) return;
+    if (!isAvailable()) {
+      void announceInstalledUpdate();
+      return;
+    }
     if (blocked()) {
       if (notice) {
         notice.cancel();

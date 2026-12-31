@@ -329,6 +329,8 @@ export class CaptureRuntime {
 
   letOthersPass(id) { if (this.#dispatch.letOthersPass(id)) this.pump(); }
 
+  blocksRecovery(id) { return this.#dispatch.blocksRecovery(id); }
+
   draining(id) { return this.#dispatch.draining(id); }
 
   allowPosts(lease) { this.#dispatch.allowPosts(lease); }

@@ -10,6 +10,7 @@ class _MemoryInfo:
     rss: int
 
 class Process:
+    pid: int
     _proc: _NativeProcess
     def __init__(self, pid: int | None = None) -> None: ...
     def children(self, recursive: bool = False) -> list[Process]: ...
