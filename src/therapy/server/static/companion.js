@@ -1992,9 +1992,13 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
       const nextId = event.detail?.sessionId;
       cancelQueuedPlayback({ sessionId: typeof nextId === "string" ? nextId : null });
     });
-    for (const event of ["therapy:session-new", "therapy:covered", "therapy:account-changed", "therapy:data-reset"]) {
+    for (const event of ["therapy:session-new", "therapy:account-changed", "therapy:data-reset"]) {
       document.addEventListener(event, releasePlayback);
     }
+    document.addEventListener("therapy:covered", (event) => {
+      if (event?.detail?.visualOnly === true) return;
+      releasePlayback();
+    });
     window.addEventListener("pagehide", releasePlayback);
     document.addEventListener("therapy:session-deleted", (event) => {
       const deletedId = event.detail?.sessionId;

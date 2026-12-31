@@ -466,7 +466,7 @@ export class OrderedDispatch {
       }
       return true;
     }
-    if (this.#post && this.#peer.posts) return this.#postPcm(this.#slot, pinned);
+    if (this.#post && (this.#peer.posts || pinned.segmentCount > 0)) return this.#postPcm(this.#slot, pinned);
     if (!this.#startPcm(this.#slot, pinned)) return false;
     this.pump();
     return true;
@@ -786,6 +786,7 @@ export class OrderedDispatch {
     let posted;
     try {
       posted = Promise.resolve(this.#post({id, session, pcm, persona, accountId, signal: abort.signal,
+        ...(row.intent.segmentCount > 0 ? {segmentCount: row.intent.segmentCount} : {}),
         ...(row.onset ? {onset: row.onset} : {}), ...(captureMode ? {captureMode} : {})}));
     } catch {
       posted = Promise.resolve(false);
@@ -860,7 +861,11 @@ export class OrderedDispatch {
           }
           return;
         }
-        if (replay === slot.row && replay.streamFallback) {
+        if (replay === slot.row && replay.intent?.segmentCount > 0 && this.#post) {
+          replay.streamFallback = false;
+          replay.streamLease = null;
+          this.#postPcm(slot, replay.intent);
+        } else if (replay === slot.row && replay.streamFallback) {
           if (this.#post && this.#peer.posts) {
             replay.streamFallback = false;
             replay.streamLease = null;

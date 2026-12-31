@@ -39,6 +39,7 @@
   }
 
   const COVERED = "therapy-covered";
+  const VISUAL_ONLY = "therapy-visual-only";
   const coverStyle = document.createElement("style");
   coverStyle.textContent =
     ":where([data-theme=light]){--ink-000:#efece6;--ink-100:#faf8f5;--ink-300:#d8d4cb;--field-edge:#6b6b65;" +
@@ -98,13 +99,31 @@
     if (first === document.activeElement) first.blur();
     first?.focus({ focusVisible: byKeyboard || first instanceof HTMLInputElement });
   };
-  const setCovered = (covered) => {
+  const setCovered = (covered, { visualOnly = false } = {}) => {
     const classes = document.documentElement.classList;
-    if (classes.contains(COVERED) === covered) return;
-    classes.toggle(COVERED, covered);
-    document.dispatchEvent(new Event(covered ? "therapy:covered" : "therapy:uncovered"));
+    const wasCovered = classes.contains(COVERED);
+    const wasVisualOnly = classes.contains(VISUAL_ONLY);
+    if (!covered) {
+      classes.remove(VISUAL_ONLY);
+      if (!wasCovered) return;
+      classes.remove(COVERED);
+      document.dispatchEvent(new Event("therapy:uncovered"));
+      return;
+    }
+    // Never downgrade an existing hard cover (startup or actual lock) to visual-only.
+    const effectiveVisualOnly = visualOnly && (!wasCovered || wasVisualOnly);
+    classes.add(COVERED);
+    classes.toggle(VISUAL_ONLY, effectiveVisualOnly);
+    if (!wasCovered || (wasVisualOnly && !effectiveVisualOnly)) {
+      document.dispatchEvent(new CustomEvent("therapy:covered", { detail: { visualOnly: effectiveVisualOnly } }));
+    }
   };
-  const cover = () => setCovered(true);
+  const cover = (options) => setCovered(true, options);
+  const obscure = () => setCovered(true, { visualOnly: true });
+  gate.isHardLocked = () => {
+    const classes = document.documentElement.classList;
+    return classes.contains(COVERED) && !classes.contains(VISUAL_ONLY);
+  };
   // The Care onboarding check can still be running after sign-in succeeds.
   const finishLaunch = () => document.querySelector(".launch[data-launch=pending]")?.setAttribute("data-launch", "ready");
   const uncover = () => {
@@ -289,11 +308,19 @@
   let lockedElsewhere = false;
   let accountTransition = null;
   let returningReport = null;
+  let backgroundActivityReport = null;
+  let lastBackgroundActivityAt = 0;
   let activeCheck = null;
   let presenceSeq = 0;
   let needsPresenceSync = false;
 
+  function cancelBackgroundActivityReport() {
+    backgroundActivityReport?.abort();
+    backgroundActivityReport = null;
+  }
+
   function cancelReturningReport() {
+    cancelBackgroundActivityReport();
     returningReport?.abort();
     returningReport = null;
   }
@@ -814,13 +841,13 @@
   }
 
   function showChecking() {
-    cover();
+    obscure();
   }
 
   function showUnreachable() {
     resolveStartup?.(false);
     stopHeartbeat();
-    cover();
+    obscure();
     finishLaunch();
     if (document.getElementById("therapy-unreachable")) return;
     cancelOnboarding();
@@ -1396,10 +1423,11 @@
     if (!hasLock()) return;
     const seq = ++presenceSeq;
     if (!visible) {
+      lastBackgroundActivityAt = 0;
       cancelReturningReport();
       stopHeartbeat();
       if (pendingDiscard) closeSheet();
-      cover();
+      obscure();
       api("POST", "/api/auth/presence", { visible: false, tab: TAB, seq }, { keepalive: true }).catch(() => {});
       return;
     }
@@ -1482,6 +1510,44 @@
     usedSince = true;
     if (Date.now() - lastUseReport >= USE_REPORT_MS) report(true);
   }
+
+  gate.hasLock = () => hasLock();
+  gate.lockAfterSeconds = () => Number(state?.lock_after_seconds) || 300;
+  gate.noteBackgroundActivity = () => {
+    if (!hasLock() || !state || state.locked || accountTransition) return;
+    if (document.visibilityState !== "hidden") return;
+    const now = Date.now();
+    if (now - lastBackgroundActivityAt < USE_REPORT_MS) return;
+    lastBackgroundActivityAt = now;
+    cancelBackgroundActivityReport();
+    const controller = new AbortController();
+    backgroundActivityReport = controller;
+    const seq = ++presenceSeq;
+    const epoch = lockEpoch;
+    void api(
+      "POST",
+      "/api/auth/presence",
+      { visible: false, tab: TAB, active: true, seq },
+      { timeouts: [HEARTBEAT_TIMEOUT_MS], signal: controller.signal },
+    ).then(async (response) => {
+      if (controller.signal.aborted || accountTransition || epoch !== lockEpoch) return;
+      if (response.status === 401) return signIn();
+      if (response.ok) {
+        const body = await response.json();
+        if (controller.signal.aborted || accountTransition || epoch !== lockEpoch) return;
+        if (body.locked) lockedByServer();
+      }
+    }).catch(() => {
+      /* offline: the server enforces its own lock clock */
+    }).finally(() => {
+      if (backgroundActivityReport === controller) backgroundActivityReport = null;
+    });
+  };
+  gate.enforceBackgroundLock = () => {
+    if (!hasLock() || !state || state.locked || accountTransition) return false;
+    lockedByServer();
+    return true;
+  };
 
   for (const kind of ["pointerdown", "keydown", "touchstart"]) {
     document.addEventListener(kind, used, { capture: true, passive: true });

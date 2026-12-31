@@ -755,6 +755,7 @@ function setOpenSession(sessionId) {
     if (openSessionId !== null) {
       waitingVoiceTurns.clear();
     } else if (nextSessionId !== null) {
+      flushStagedSegmentsForSession(nextSessionId);
       for (const [key, entry] of waitingVoiceTurns.entries()) {
         if (entry.sessionId && entry.sessionId !== nextSessionId) {
           waitingVoiceTurns.delete(key);
@@ -2265,6 +2266,15 @@ function endTalkContact(token) {
   queueMicrotask(restoreRepliesAfterTalk);
 }
 
+function clearTalkContactForHide() {
+  if (talkContact === null) return;
+  talkContact = null;
+  if (talkSilencesReplies && !(pushToTalk && window.VoiceDock?.isLatched?.())) {
+    talkSilencesReplies = false;
+    applySpeaker();
+  }
+}
+
 // A latched tap is still recording after its contact ends.
 function restoreRepliesAfterTalk() {
   if (!talkSilencesReplies || talkContact !== null
@@ -2529,21 +2539,22 @@ function handleLivePlayout(message, connection, dataChannel) {
   }
 }
 
-function sendUserSpeaking(active, reason, press = userSpeaking) {
+function sendUserSpeaking(active, reason, press = userSpeaking, sampleOffset = null) {
   if (!press || !isActiveChannel()) return;
   press.seq += 1;
   channel.send(JSON.stringify({
     type: "user_speaking", active, turn_id: press.turnId, seq: press.seq, reason,
     ...(press.captureMode === "manual" ? {capture_mode: "manual"} : {}),
+    ...(Number.isSafeInteger(sampleOffset) && sampleOffset >= 0 ? {sample_offset: sampleOffset} : {}),
     client_heard_ms: liveReplyStartedAt === null ? 0 : Math.round(performance.now() - liveReplyStartedAt),
   }));
 }
 
 // The press has ended, but its recording may still be draining or switching to HTTP.
 function renewManualHandoff(press) {
-  const {turnId, peer, owner} = press;
+  const {turnId, owner} = press;
   const until = performance.now() + MANUAL_HANDOFF_LIMIT_MS;
-  const current = () => isActiveChannel(peer) && owner === conversationOwnershipToken;
+  const current = () => isActiveChannel() && owner === conversationOwnershipToken;
   const timer = setInterval(() => {
     const entry = audioTurnOutbox.get(turnId);
     if (!current() || userSpeaking || performance.now() >= until
@@ -3051,7 +3062,7 @@ function disconnectConversation(
   } = {},
 ) {
   if (cancelPending) cancelConnectionAttempt();
-  if (conversationEnded && cutParked) captureRuntime?.cutoffParked();
+  if (conversationEnded && cutParked) captureRuntime?.cutoffParked({departing: true});
   const connection = pc;
   const peerId = peerConnectionId;
   // Released first, so a turn still stopping is on the wire and named below.
@@ -3310,8 +3321,40 @@ function startMicLevel(stream) {
   // the capture graph could not be built does the meter open its own.
   let fallback = null;
   let samples = null;
+  let hiddenTimer = null;
+  let active = true;
+  const scheduleNext = () => {
+    if (!active) return;
+    if (document.hidden) {
+      micLevelFrame = null;
+      if (hiddenTimer === null) hiddenTimer = setTimeout(sample, 50);
+    } else {
+      if (hiddenTimer !== null) {
+        clearTimeout(hiddenTimer);
+        hiddenTimer = null;
+      }
+      micLevelFrame = requestAnimationFrame(sample);
+    }
+  };
+  const onVisibility = () => {
+    if (!active) return;
+    if (document.hidden) {
+      if (micLevelFrame !== null) {
+        cancelAnimationFrame(micLevelFrame);
+        micLevelFrame = null;
+      }
+      if (hiddenTimer === null) hiddenTimer = setTimeout(sample, 50);
+    } else {
+      if (hiddenTimer !== null) {
+        clearTimeout(hiddenTimer);
+        hiddenTimer = null;
+      }
+      if (micLevelFrame === null) micLevelFrame = requestAnimationFrame(sample);
+    }
+  };
   const sample = () => {
-    if (micLevelFrame === null) return;
+    hiddenTimer = null;
+    if (!active) return;
     let analyser = captureMeter;
     if (!analyser && captureUnavailable && fallback !== false) {
       // `false` remembers a refusal so a failing context is not retried per frame.
@@ -3328,14 +3371,21 @@ function startMicLevel(stream) {
     }
     VoiceDock.setMicLevel(level);
     window.Companion?.setMicLevel(level);
-    micLevelFrame = requestAnimationFrame(sample);
+    scheduleNext();
   };
+  document.addEventListener("visibilitychange", onVisibility);
   micLevelStop = () => {
+    active = false;
+    document.removeEventListener("visibilitychange", onVisibility);
+    if (hiddenTimer !== null) {
+      clearTimeout(hiddenTimer);
+      hiddenTimer = null;
+    }
     if (fallback) void fallback.context.close().catch((error) => {
       console.warn("[microphone meter cleanup failed]", error);
     });
   };
-  micLevelFrame = requestAnimationFrame(sample);
+  scheduleNext();
 }
 
 function openFallbackMeter(stream) {
@@ -5157,6 +5207,7 @@ function createRenderCaptureGraph() {
   };
   graph.ledger = captureRuntime.graph({worker, producer: "render", tailMs: RENDER_TAIL_MS,
     pushToTalk: () => pushToTalk,
+    allowBackgroundCapture: backgroundCapturePermitted,
     admit: intent => admitNativeGesture(graph, intent),
     streamCapture: () => voiceStreamCapture(graph),
     onInput: event => applyNativeInput(graph, event),
@@ -5210,6 +5261,7 @@ function createTrackProcessorCaptureGraph() {
   };
   graph.ledger = captureRuntime.graph({worker, producer:"native-marked", tailMs:RENDER_TAIL_MS,
     pushToTalk: () => pushToTalk,
+    allowBackgroundCapture: backgroundCapturePermitted,
     admit: intent => admitNativeGesture(graph, intent),
     streamCapture: () => voiceStreamCapture(graph),
     onInput: event => applyNativeInput(graph, event),
@@ -5581,14 +5633,16 @@ function holdColdPressForRebuild(graph) {
   const {arm, promote} = coldPress;
   const dockId = externalNativeId === arm.id ? null : arm.id;
   const contact = dockId ? window.VoiceDock?.openContact() : null;
-  pendingLedgerPress = {pressUs: arm.pressUs, mode: promote?.mode ?? null,
+  const latched = dockId ? Boolean(window.VoiceDock?.isLatched?.() || promote?.latched) : Boolean(promote?.latched);
+  pendingLedgerPress = {pressUs: arm.pressUs, mode: promote?.mode ?? null, latched,
     end: null, dockId, contact, coldPress};
   if (!dockId) externalNativeId = null;
 }
 
 function coldDockContact(pending, contact) {
   if (!pending?.coldPress || !pending.dockId) return null;
-  return {id: pending.dockId, mode: pending.mode, contact, deliveredUs: pending.coldPress.arm.deliveredUs};
+  return {id: pending.dockId, mode: pending.mode, latched: Boolean(pending.latched),
+    contact, deliveredUs: pending.coldPress.arm.deliveredUs};
 }
 
 function mountRebuildDock() {
@@ -5596,7 +5650,7 @@ function mountRebuildDock() {
   const held = coldDockContact(pendingLedgerPress, pendingLedgerPress?.contact);
   rebuildDock = CaptureV62.mountVoiceDock({
     handsFree: !pushToTalk, input: holdDockInput, held, onQuickTap: showHoldToTalkHint,
-    allowClickToRecord: false,
+    allowClickToRecord: true,
   });
   window.VoiceDock = bindVoiceDock(rebuildDock);
 }
@@ -5620,6 +5674,7 @@ function holdDockInput(event) {
   } else if (event.type === "promote" && pendingLedgerPress) {
     if (event.mode === "hold") dismissHoldToTalkHint();
     pendingLedgerPress.mode = event.mode;
+    if (event.latched === true) pendingLedgerPress.latched = true;
     if (pendingLedgerPress.coldPress) {
       if (event.mode === "tap") {
         pendingLedgerPress = null;
@@ -5720,7 +5775,12 @@ function replayLedgerPress() {
   if (pending.end) finishExternalNativeGesture({detail: pending.end});
   else if (rebuildDock && pending.dockId && externalNativeId) {
     // Still open: the graph's dock carries it from here, under the graph's id for it.
-    const held = {id: externalNativeId, mode: pending.mode, contact: rebuildDock.openContact()};
+    const held = {
+      id: externalNativeId,
+      mode: pending.mode,
+      latched: Boolean(pending.latched || rebuildDock.isLatched?.()),
+      contact: rebuildDock.openContact(),
+    };
     externalNativeId = null;
     mountNativeDock(captureGraph, held);
     return;
@@ -7698,8 +7758,8 @@ function disconnectConversationForHiddenPage(event) {
   return hiddenPageDisconnect;
 }
 
-window.addEventListener("pagehide", event => {
-  // Start fallback writes while the pagehide handler is still on the stack.
+function hardDepartPage(event) {
+  // Start fallback writes while the pagehide/freeze handler is still on the stack.
   // The ACK wait's finalizer may never run once the page is frozen or killed.
   void disconnectConversationForHiddenPage(event);
   captureRuntime?.cutoff({pagehide: true});
@@ -7707,9 +7767,10 @@ window.addEventListener("pagehide", event => {
     if (entry.messages.at(-1)?.phase === "end") persistAudioTurn(entry.turnId);
   }
   void telemetry.flush();
-});
+}
 
-document.addEventListener("freeze", () => captureRuntime?.cutoff());
+window.addEventListener("pagehide", hardDepartPage);
+document.addEventListener("freeze", hardDepartPage);
 
 function requireCurrentConnectionAttempt(attempt) {
   if (connectionAttempt !== attempt || attempt.controller.signal.aborted) {
@@ -8131,10 +8192,16 @@ function focusModeOpen() {
   return document.documentElement.classList.contains("focus-active");
 }
 
+function isHardLocked() {
+  const classes = document.documentElement.classList;
+  return classes.contains("therapy-covered") && !classes.contains("therapy-visual-only");
+}
+
 // In view: the page is visible, and so is its transcript, with nothing over it.
 function transcriptInView() {
   const root = document.documentElement;
   return document.visibilityState === "visible"
+    && !root.classList.contains("therapy-covered")
     && !chat.hidden
     && !TRANSCRIPT_COVERS.some((cover) => root.classList.contains(cover))
     && !document.querySelector("dialog:modal");
@@ -8412,7 +8479,7 @@ async function connect(
   let candidateDispatcher = null;
   try {
     // A locked sign-in refuses every request with 423; wait for the unlock.
-    if (document.documentElement.classList.contains("therapy-covered")) {
+    if (isHardLocked()) {
       await waitForPageUncovered(attempt.controller.signal);
     }
     enterStage(attempt, "peer_setup");
@@ -8543,6 +8610,16 @@ async function connect(
       }
       if (captureRuntime.ack(msg, dataChannel)) return;
       if (pc !== connection || channel !== dataChannel) return;
+      if (msg.type === "idle_disconnect") {
+        backgroundIdleDeparted = true;
+        intentionalConnections.add(connection);
+        disconnectConversation(false, {
+          conversationEnded: true,
+          releaseStandby: true,
+          resumeMicrophone: true,
+        });
+        return;
+      }
       if (msg.type === "answer_playout") {
         handleLivePlayout(msg, connection, dataChannel);
         return;
@@ -9421,7 +9498,7 @@ function requestVoiceMicrophone(admission = null, {quiet = false} = {}) {
   request.ready = (async () => {
     try {
       if (document.visibilityState !== "visible") await waitForPageVisible(signal);
-      if (document.documentElement.classList.contains("therapy-covered")) {
+      if (isHardLocked()) {
         await waitForPageUncovered(signal);
       }
       if (signal.aborted) return false;
@@ -9440,6 +9517,12 @@ function requestVoiceMicrophone(admission = null, {quiet = false} = {}) {
       micTrack = track;
       // A headset pulled out ends its microphone: the one that is left takes its place.
       track.addEventListener("ended", () => { if (micTrack === track) dropSilentMicrophone(); }, {once: true});
+      track.addEventListener("mute", () => {
+        if (micTrack === track && document.hidden) backgroundMicInterrupted = true;
+      });
+      track.addEventListener("unmute", () => {
+        if (micTrack === track) backgroundMicInterrupted = false;
+      });
       voiceMicrophoneEnabled = true;
       telemetry.enqueue({ name: "media_permission", outcome: "granted" });
       playLiveReplies();
@@ -9657,8 +9740,11 @@ function startConversation(opts = {}, conversationIntent = null) {
   // microphone nobody is using is not opened again for each: only for a server that answers.
   const repairing = Reconnect.recovering && !switchesConversation;
   const listening = localCaptureDemanded();
+  const keepLiveBackgroundMic = document.hidden && voiceMicrophoneEnabled && micTrack?.readyState === "live" && !switchesConversation;
   disconnectConversation(false, {
-    conversationEnded: switchesConversation, keepMicrophone: repairing && listening,
+    conversationEnded: switchesConversation,
+    keepMicrophone: (repairing && listening) || keepLiveBackgroundMic,
+    cutParked: switchesConversation,
   });
   resumeAudioCaptureGraph();
   const attempt = {
@@ -13000,20 +13086,135 @@ document.addEventListener("therapy:voice-end", (event) => {
   }
   if (failedGesture && standbyPreparationPending) prepareStandbyWhenQuiet();
 });
+// Background voice continuity policy & tiered idle self-departure.
+const BACKGROUND_AWAITING_IDLE_MS = 3 * 60 * 1000;
+const BACKGROUND_HANDSFREE_IDLE_MS = 15 * 60 * 1000;
+const BACKGROUND_IDLE_CHECK_MS = 15_000;
+let backgroundIdleSince = null;
+let backgroundIdleTimer = null;
+let backgroundIdleDeparted = false;
+let backgroundLockNoticePending = false;
+let backgroundMicInterrupted = false;
+let backgroundInterruptedLatchNotice = false;
+
+function backgroundCapturePermitted() {
+  return Boolean(
+    !isHardLocked()
+    && !hangUpInProgress()
+    && !backgroundIdleDeparted
+    && (
+      !pushToTalk
+      || window.VoiceDock?.isLatched?.()
+      || hasNativeReleasedTurn()
+      || stoppingTurns.length > 0
+    )
+  );
+}
+
+function hasPendingBackgroundWork() {
+  return Boolean(
+    userSpeaking
+    || window.VoiceDock?.isLatched?.()
+    || Turn.state === Turn.STATES.SENDING
+    || Turn.state === Turn.STATES.RECEIVED
+    || Turn.state === Turn.STATES.TRANSCRIBING
+    || Turn.state === Turn.STATES.ANSWERING
+    || queuedMessages.length > 0
+    || pendingTypedEchoes.length > 0
+    || audioTurnOutbox.size > 0
+    || pendingDurableAudioTurns.size > 0
+    || waitingAudioTurnBubbles.size > 0
+    || replyPlaying
+    || window.Companion?.hasActiveLiveSpeaking?.()
+  );
+}
+
+function backgroundIdleLimitMs() {
+  if (!pushToTalk) {
+    if (window.TherapyAccountGate?.hasLock?.()) {
+      const lockMs = window.TherapyAccountGate.lockAfterSeconds() * 1000;
+      return Math.min(BACKGROUND_HANDSFREE_IDLE_MS, lockMs);
+    }
+    return BACKGROUND_HANDSFREE_IDLE_MS;
+  }
+  return BACKGROUND_AWAITING_IDLE_MS;
+}
+
+function backgroundIdleExpired() {
+  return backgroundIdleSince !== null && Date.now() - backgroundIdleSince >= backgroundIdleLimitMs();
+}
+
+function backgroundSessionActive() {
+  return Boolean(
+    !isHardLocked()
+    && !hangUpInProgress()
+    && !backgroundIdleDeparted
+    && (pc || peerConnectionId || connectionAttempt || Reconnect.recovering)
+    && (backgroundCapturePermitted() || hasPendingBackgroundWork() || !backgroundIdleExpired())
+  );
+}
+
+function stopBackgroundIdleMonitor() {
+  if (backgroundIdleTimer !== null) {
+    clearInterval(backgroundIdleTimer);
+    backgroundIdleTimer = null;
+  }
+  backgroundIdleSince = null;
+}
+
+function checkBackgroundIdle() {
+  if (!document.hidden) {
+    stopBackgroundIdleMonitor();
+    return;
+  }
+  if (!pc && !peerConnectionId && !connectionAttempt && !Reconnect.recovering) {
+    stopBackgroundIdleMonitor();
+    return;
+  }
+  if (hasPendingBackgroundWork()) {
+    backgroundIdleSince = null;
+    window.TherapyAccountGate?.noteBackgroundActivity?.();
+    return;
+  }
+  if (backgroundIdleSince === null) backgroundIdleSince = Date.now();
+  if (Date.now() - backgroundIdleSince < backgroundIdleLimitMs()) return;
+  stopBackgroundIdleMonitor();
+  backgroundIdleDeparted = true;
+  if (!pushToTalk && window.TherapyAccountGate?.hasLock?.()) {
+    backgroundLockNoticePending = true;
+    window.TherapyAccountGate.enforceBackgroundLock?.();
+  } else if (!pushToTalk) {
+    backgroundLockNoticePending = true;
+  }
+  void disconnectConversationForHiddenPage(null);
+}
+
+function startBackgroundIdleMonitor() {
+  stopBackgroundIdleMonitor();
+  backgroundIdleDeparted = false;
+  if (hasPendingBackgroundWork()) {
+    window.TherapyAccountGate?.noteBackgroundActivity?.();
+  } else {
+    backgroundIdleSince = Date.now();
+  }
+  backgroundIdleTimer = setInterval(checkBackgroundIdle, BACKGROUND_IDLE_CHECK_MS);
+}
+
+Reconnect.setAllowHidden(() => backgroundSessionActive());
+
 // The dock distinguishes a lifecycle end from the pointer paths that really do
 // abandon a gesture. `pagehide` remains a second chance to release the live-path
 // hold when the browser tears the context down without delivering that event.
 window.addEventListener("pagehide", releaseTurnHold);
 window.addEventListener("pagehide", () => interruptLivePlayout());
 window.addEventListener("pagehide", () => userSpeakingEnded(userSpeaking?.turnId, "lifecycle"));
-document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "hidden") interruptLivePlayout();
-  if (document.hidden) userSpeakingEnded(userSpeaking?.turnId, "lifecycle");
-});
 
-// The account gate covers the page while the sign-in is locked. The call stays
-// up, but nothing behind a lock screen may hold the microphone.
-document.addEventListener("therapy:covered", () => {
+// The account gate covers the page while the sign-in is locked. Benign hide uses
+// `visualOnly: true` so background voice and playback continue; an actual lock
+// (or startup/sign-out/account-change cover) stops the microphone and playback.
+document.addEventListener("therapy:covered", (event) => {
+  if (event?.detail?.visualOnly === true) return;
+  stopBackgroundIdleMonitor();
   interruptLivePlayout();
   revokeVoiceInput();
   const reached = ledgerCapture(captureGraph) && (captureGraph.source
@@ -13049,37 +13250,59 @@ document.addEventListener("therapy:uncovered", () => {
 void loadConversationStyle();
 void syncPushIfGranted();
 
-/* The page's lifecycle has one listener, and it is this one.
+/* The page's lifecycle has one visibilitychange listener, and it is this one.
  *
- * Going hidden is two decisions in a fixed order — end the gesture that is still
- * being held, then release what was recording it — and they used to be made in
- * two files, each with its own `visibilitychange` listener. Which ran first was
- * whichever registered first: this file at module evaluation, the dock from
- * `init()` on `DOMContentLoaded`. It happened to come out right, and only
- * because releasing capture first nulls the mode the later end would have read,
- * so the turn was not reported as one that never recorded. A `defer`, a bundler,
- * or a dynamic import reorders those registrations and the spurious failure comes
- * back. So the dock no longer listens, the order is written here, and the failure
- * mode is gone rather than documented.
- *
- * Coming back is this listener's other half: a conversation the background
- * dropped is brought back rather than leaving the owner on the wreck of it. A
- * live peer needs nothing, and an attempt already waiting on this same return
- * will resume itself the moment the page is visible — starting a second one
- * would race it.
+ * Switching tabs or apps (`document.hidden`) keeps an active conversation alive across
+ * all four modes (hands-free, hold-to-talk, click-to-talk, and texting):
+ * - An unlatched physical press-and-hold drafts cleanly and clears its mute token.
+ * - Latched click-to-talk and hands-free keep capturing; released turns and typed
+ *   messages keep uploading and receiving live voice replies.
+ * - A non-destructive checkpoint flush runs immediately so silent iOS kills never lose data.
+ * - Hard teardown (`pagehide`, `freeze`, actual lock, or background idle timeout) still
+ *   performs full departure with `owner_left=true`.
  */
-document.addEventListener("visibilitychange", event => {
-  // `hidden` is the whole of "not visible", and the property the gesture end was
-  // always driven from.
+document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
-    // Safari on iOS frequently never follows this with `pagehide`, so this is
-    // the primary lifecycle boundary. Start the real data-channel flush and
-    // bounded acknowledgement while that channel can still make a round trip.
-    void disconnectConversationForHiddenPage(event);
+    const physicalEnded = window.VoiceDock?.endPhysicalHoldForHide?.() === true;
+    if (physicalEnded) {
+      clearTalkContactForHide();
+      if (userSpeaking && !window.VoiceDock?.isLatched?.() && pushToTalk) {
+        userSpeakingEnded(userSpeaking.turnId, "lifecycle");
+      }
+    }
+    flushQueuedAudioTurns();
+    captureRuntime?.flushCheckpoints?.();
+    void telemetry.flush();
+    if (pc || peerConnectionId || connectionAttempt || Reconnect.recovering || backgroundCapturePermitted()) {
+      startBackgroundIdleMonitor();
+    }
     return;
   }
-  const interrupted = conversationInterruptedByHide;
+  stopBackgroundIdleMonitor();
+  const interrupted = conversationInterruptedByHide || backgroundIdleDeparted;
   conversationInterruptedByHide = false;
+  backgroundIdleDeparted = false;
+  if (backgroundInterruptedLatchNotice) {
+    backgroundInterruptedLatchNotice = false;
+    window.Toast?.show?.({
+      message: I18n.t("voiceRecordingInterruptedDraft"),
+      duration: 6000,
+      noticeKey: "recording-interrupted-draft",
+    });
+  }
+  if (backgroundLockNoticePending) {
+    backgroundLockNoticePending = false;
+    window.Toast?.show?.({
+      message: I18n.t("handsFreeBackgroundStopped"),
+      duration: 6000,
+      noticeKey: "hands-free-background-stopped",
+    });
+  }
+  if (backgroundMicInterrupted && !pushToTalk && voiceMicrophoneEnabled && !micTrack) {
+    backgroundMicInterrupted = false;
+    void requestVoiceMicrophone();
+  }
+  playLiveReplies();
   for (const [turnId, pending] of pendingDurableAudioTurns) {
     if (pending.sessionId === openSessionId) void refreshDurableVoiceStatus(turnId);
   }
@@ -13106,9 +13329,11 @@ document.addEventListener("visibilitychange", event => {
   }
   // Rebuild only the source-free standby. `startConversation` promotes and
   // resumes it if this page has a conversation to reconnect.
-  void prepareStandbyCaptureGraph().catch((error) => {
-    console.warn("[voice-turn standby warm-up failed]", error);
-  });
+  if (!captureGraph) {
+    void prepareStandbyCaptureGraph().catch((error) => {
+      console.warn("[voice-turn standby warm-up failed]", error);
+    });
+  }
   if (peerConnectionId || connectionAttempt) return;
   if (interrupted && (openSessionId || resumableSessionId)) {
     void startConversation().catch(observeConnectionRejection);
@@ -13129,6 +13354,7 @@ function isSafeToRefresh() {
     && (!window.TherapyAccountGate || window.TherapyAccountGate.settled === true)
     && !document.querySelector("[data-therapy-gate]")
     && pushToTalk === true && !voiceInputRequested
+    && !window.VoiceDock?.isLatched?.()
     && !window.Companion?.isPlaying?.({ silentPeer }) && (botAudio.paused || botAudio.ended || silentPeer)
     && ![CAPTURING, CAPTURED, SENDING, RECEIVED, TRANSCRIBING, ANSWERING].includes(Turn.state)
     && !captureActive && !bufferedTurnMode && !captureArmRequested
@@ -13332,8 +13558,140 @@ async function postKeptRecording(intent) {
 
 // A released turn's audio, posted while its conversation is open: true once the server holds it.
 // The channel carried 21-32 KB/s on the owner's phone, where this took 1.9 s for 1 MB.
+// Multi-segment stitched recording staging for click-to-talk turns > 9 minutes.
+const stagedRecordingSegments = new Map();
+
+function voiceUploadHeaders(accountId = null) {
+  return {
+    "X-Therapy-Account": accountId ?? "local",
+    ...(accountId ? {"X-Therapy-Owner-Generation": window.TherapyAccountGate?.ownerGeneration ?? "original"} : {}),
+  };
+}
+
+async function uploadVoiceSegment(session, groupId, segmentIndex, entry, accountId = null, signal = undefined) {
+  if (entry.uploaded) return true;
+  if (!session || !navigator.onLine || voiceAccountId() !== accountId || !entry.pcm) return false;
+  if (entry.promise) return entry.promise;
+  entry.promise = (async () => {
+    try {
+      const response = await fetch(
+        `/api/sessions/${encodeURIComponent(session)}/voice-segments/${encodeURIComponent(groupId)}/${segmentIndex}`,
+        {
+          method: "POST",
+          body: entry.pcm,
+          signal,
+          headers: {"Content-Type": "application/octet-stream", ...voiceUploadHeaders(accountId)},
+        },
+      );
+      if (response.ok) {
+        entry.uploaded = true;
+        entry.pcm = null; // Free browser RAM once durably staged on server.
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    } finally {
+      entry.promise = null;
+    }
+  })();
+  return entry.promise;
+}
+
+async function stageRolledSegment(effect) {
+  const {groupId, segmentIndex, pcm, session, accountId = null} = effect;
+  const sha256 = await CaptureV62.pcmDigest(pcm);
+  let group = stagedRecordingSegments.get(groupId);
+  if (!group) {
+    group = {session: session || openSessionId, accountId, segments: new Map()};
+    stagedRecordingSegments.set(groupId, group);
+  }
+  if (!group.session && (session || openSessionId)) group.session = session || openSessionId;
+  const entry = {pcm, sha256, uploaded: false, promise: null};
+  group.segments.set(segmentIndex, entry);
+  if (group.session) {
+    void uploadVoiceSegment(group.session, groupId, segmentIndex, entry, accountId);
+  }
+}
+
+function flushStagedSegmentsForSession(sessionId) {
+  if (!sessionId) return;
+  for (const [groupId, group] of stagedRecordingSegments) {
+    if (!group.session) group.session = sessionId;
+    if (group.session !== sessionId) continue;
+    for (const [index, entry] of group.segments) {
+      if (!entry.uploaded && entry.pcm) {
+        void uploadVoiceSegment(sessionId, groupId, index, entry, group.accountId);
+      }
+    }
+  }
+}
+
+function discardStagedSegments(groupId, sessionId = null) {
+  const group = stagedRecordingSegments.get(groupId);
+  stagedRecordingSegments.delete(groupId);
+  const targetSession = sessionId || group?.session || openSessionId;
+  if (!group || !targetSession) return;
+  void fetch(
+    `/api/sessions/${encodeURIComponent(targetSession)}/voice-segments/${encodeURIComponent(groupId)}`,
+    {
+      method: "DELETE",
+      keepalive: true,
+      headers: voiceUploadHeaders(group.accountId),
+    },
+  ).catch(() => {});
+}
+
+async function postStitchedRecording(intent) {
+  const {id, session, pcm, persona, accountId = null, signal, onset, captureMode, segmentCount} = intent;
+  if (!session || !navigator.onLine || voiceAccountId() !== accountId) return false;
+  const group = stagedRecordingSegments.get(id);
+  if (!group) return false;
+  group.session = session;
+  const finalIndex = segmentCount;
+  const finalSha = await CaptureV62.pcmDigest(pcm);
+  const finalEntry = {pcm, sha256: finalSha, uploaded: false, promise: null};
+  group.segments.set(finalIndex, finalEntry);
+
+  const totalSegments = segmentCount + 1;
+  const shaList = [];
+  for (let i = 0; i < totalSegments; i += 1) {
+    const seg = group.segments.get(i);
+    if (!seg) return false;
+    if (!seg.uploaded) {
+      const ok = await uploadVoiceSegment(session, id, i, seg, accountId, signal);
+      if (!ok) return false;
+    }
+    shaList.push(seg.sha256);
+  }
+  const response = await fetch(
+    `/api/sessions/${encodeURIComponent(session)}/voice-segments/${encodeURIComponent(id)}/finalize`,
+    {
+      method: "POST",
+      signal,
+      headers: {"Content-Type": "application/json", ...voiceUploadHeaders(accountId)},
+      body: JSON.stringify({
+        total_segments: totalSegments,
+        segment_sha256s: shaList,
+        turn_id: id,
+        persona: persona || null,
+        capture_mode: captureMode || "manual",
+        existing: false,
+        ...(onset?.client_session_epoch_id ? {client_session_epoch_id: onset.client_session_epoch_id} : {}),
+        ...(Number.isFinite(onset?.onset_mono_ms) ? {onset_mono_ms: onset.onset_mono_ms} : {}),
+      }),
+    },
+  );
+  if (response.ok) {
+    stagedRecordingSegments.delete(id);
+    return true;
+  }
+  return false;
+}
+
 async function postReleasedTurn(intent) {
   try {
+    if (intent?.segmentCount > 0) return await postStitchedRecording(intent);
     return (await uploadVoiceTurn(intent, true))?.ok === true;
   } catch {
     return false;
@@ -13447,7 +13805,10 @@ function initializeCaptureRuntime() {
     checkTurn: askTurnComplete,
     captureOnset: window.PresentationReceipts.onset,
   });
-  captureRuntime.meterPolicy({replyPlaying});
+  const segmentSeconds = Number.isFinite(window.__therapyManualSegmentSeconds)
+    && window.__therapyManualSegmentSeconds > 0
+    ? window.__therapyManualSegmentSeconds : undefined;
+  captureRuntime.meterPolicy({replyPlaying, ...(segmentSeconds ? {segmentSeconds} : {})});
   voiceOutbox = new CaptureV62.VoiceOutbox({
     store: captureRecoveryStore,
     route: captureRoute,
@@ -13464,6 +13825,7 @@ function initializeCaptureRuntime() {
   window.addEventListener("online", () => {
     captureRuntime.resetTurnChecks();
     voiceOutbox.retryNow();
+    if (openSessionId) flushStagedSegmentsForSession(openSessionId);
   });
 }
 
@@ -13529,7 +13891,10 @@ function applyNativeInput(graph, event) {
     void reconcileMicInputPolicy();
   } else if (type === "promote") {
     if (event.mode === "hold") dismissHoldToTalkHint();
+    const row = nativeRows.get(id);
+    if (row && event.latched === true) row.latched = true;
   } else if (type === "release" || type === "cancel" || type === "draft") {
+    if (type === "cancel" && stagedRecordingSegments.has(id)) discardStagedSegments(id);
     if (type === "draft") dismissHoldToTalkHint();
     const row = nativeRows.get(id);
     const blocked = type === "release" && row?.promoted && !row.policyAdmitted && !micInputPolicyReady();
@@ -13634,6 +13999,26 @@ function isReleasedDraft(effect) {
 }
 
 function applyGraphEffect(graph, effect) {
+  if (effect.type === "floor-heartbeat") {
+    if (userSpeaking?.turnId === effect.id) {
+      sendUserSpeaking(true, "heartbeat", userSpeaking, effect.sampleOffset);
+    }
+    if (document.hidden) window.TherapyAccountGate?.noteBackgroundActivity?.();
+    return;
+  }
+  if (effect.type === "segment-ready") {
+    if (document.hidden) window.TherapyAccountGate?.noteBackgroundActivity?.();
+    void stageRolledSegment(effect);
+    return;
+  }
+  if (effect.type === "draft" && document.hidden && nativeRows.get(effect.id)?.latched) {
+    backgroundInterruptedLatchNotice = true;
+  }
+  if (effect.type === "discarded" || effect.type === "not-recorded" || effect.type === "refused") {
+    for (const id of effect.ids ?? [effect.id]) {
+      if (stagedRecordingSegments.has(id)) discardStagedSegments(id, effect.session);
+    }
+  }
   if (effect.type === "detector" && effect.edge === "barge-candidate") {
     if (graph === captureGraph) {
       if (effect.active) bargeInConfirmed = false;

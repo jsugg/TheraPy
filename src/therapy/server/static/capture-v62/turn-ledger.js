@@ -993,7 +993,10 @@ export class TurnLedger {
       case "arm":
       case "late-input": this.#arm(event, effects); break;
       case "promote":
-        if (row) row.promoted = true;
+        if (row) {
+          row.promoted = true;
+          if (event.latched === true) row.latched = true;
+        }
         break;
       case "policy":
         if (row && row.granted === null) {
@@ -1682,7 +1685,8 @@ export class TurnLedger {
       ...(source?.raw ? {rawPressOrdinal:nativeReadOrdinal(source, pressUs, true)} : {}),
       pressSample: Number.isSafeInteger(event.pressSample) ? event.pressSample : null, releaseSample: null,
       replayed: event.replayed === true, renderEnabledAtPress: event.renderEnabledAtPress === true,
-      promoted: false, granted: null, releaseUs: null, nativeReleaseUs: null, interruptedUs: null, proposal: null,
+      promoted: false, latched: event.latched === true, granted: null, releaseUs: null, nativeReleaseUs: null, interruptedUs: null, proposal: null,
+      segmentStart: null, segmentCount: 0, totalSegmentSamples: 0,
       checkpointRevision: 0, checkpoint: null, writing: null,
     };
     if (source?.render) {
@@ -1739,6 +1743,10 @@ export class TurnLedger {
     }
     const stall = end === null ? null : this.#stall(row);
     if (stall) end = Math.max(end, stall.end);
+    if (row.segmentStart !== null) {
+      first = Math.max(first, row.segmentStart);
+      coreFirst = Math.max(coreFirst, row.segmentStart);
+    }
     return {first, coreFirst, end, width, stall, startProved};
   }
 
@@ -1811,6 +1819,7 @@ export class TurnLedger {
       floor ? renderRawCut(source, floor) : 0);
     const enableOpening = renderEnableOpening(row);
     if (enableOpening?.proved) first = Math.max(first, enableOpening.first);
+    if (row.segmentStart !== null) first = Math.max(first, row.segmentStart);
     const target = frameTarget(source, row.endFrames, row.releaseUs, nativeReadEnd(source, row.rawReleaseOrdinal));
     const covered = target?.delivered === true;
     const endProved = covered && (source.cutoffFrames === undefined
@@ -1899,9 +1908,9 @@ export class TurnLedger {
       return;
     }
     if (a.proposal?.revision === this.#revision && a.proposal.first === first && a.proposal.end === end) return;
-    const prefixPcm = coldPrefix?.pcm ?? new Int16Array(0);
+    const prefixPcm = a.segmentCount > 0 ? new Int16Array(0) : (coldPrefix?.pcm ?? new Int16Array(0));
     // Only digital silence from the press on: the microphone never delivered sound to this turn.
-    if (!hasSound(source, first, end) && !prefixPcm.some(sample => sample !== 0)) {
+    if (!(a.segmentCount > 0) && !hasSound(source, first, end) && !prefixPcm.some(sample => sample !== 0)) {
       this.#silent(a, end, effects);
       return;
     }
@@ -1915,6 +1924,7 @@ export class TurnLedger {
     }
     const dropoutCount = source.nativeFrames ? 0 : countRenderDropouts(pcm, source.rate);
     a.proposal = {first, end, width, revision: this.#revision, discardedAtCut: null, report,
+      ...(a.segmentCount > 0 ? {segmentCount: a.segmentCount} : {}),
       ...(prefixPcm.length ? {coldPrefixSamples: prefixPcm.length} : {}),
       ...(dropoutCount ? {dropoutCount} : {}),
       ...(raw ? {rawCapture:{rate:raw.rate, firstTimestampUs:raw.firstTimestampUs,
@@ -1948,8 +1958,9 @@ export class TurnLedger {
       const enableOpening = renderEnableOpening(row);
       if (enableOpening?.late) return "late_source";
       if (enableOpening && !enableOpening.proved) return "unproved_capture";
+      const startFrame = row.segmentCount > 0 ? frameAt(source, first) : row.pressFrames.frameLow;
       if (endMapping && !validMapping(source, endMapping)
-        || frameLossIn(source, row.pressFrames.frameLow, endFrame, enableOpening)) {
+        || frameLossIn(source, startFrame, endFrame, row.segmentCount > 0 ? null : enableOpening)) {
         return "producer_drop";
       }
     }
@@ -1974,6 +1985,7 @@ export class TurnLedger {
   }
 
   #lateStart(a) {
+    if (a.segmentCount > 0) return false;
     const {source} = a;
     const start = Math.max(a.pressFrames?.frameHigh ?? Infinity,
       validMapping(source, source.microphoneDeliveredFrames) ? source.microphoneDeliveredFrames.frameHigh : -Infinity);
@@ -2122,7 +2134,7 @@ export class TurnLedger {
         Object.assign(continuity, greaterGapReport(continuity, assigned));
         continuity.discardedFrames = assigned.discardedFrames;
       }
-      if (!hasSound(source, first, end)) {
+      if (!(a.segmentCount > 0) && !hasSound(source, first, end)) {
         if (lossy(continuity) || this.#gapped(source, first, end)) this.#unproved(a, end, effects);
         else this.#silent(a, end, effects);
         continue;
@@ -2137,6 +2149,7 @@ export class TurnLedger {
       }
       if (a.proposal?.revision === this.#revision && a.proposal.first === first && a.proposal.end === end) continue;
       a.proposal = {first, end, width, revision: this.#revision, discardedAtCut: source.counter, report: continuity,
+        ...(a.segmentCount > 0 ? {segmentCount: a.segmentCount} : {}),
         sourceFirstTimestampUs: source.firstTimestampUs, sourceFirstDurationUs: source.firstDurationUs};
       effects.push({type: "publication", ...this.#identity(a), ...a.proposal,
         pcm: readRange(source, first, end)});
@@ -2649,10 +2662,10 @@ export class TurnLedger {
         && (!manual || validMapping(source, row.pressFrames)
           && !frameLossIn(source, row.pressFrames.frameLow, target.frame,
             range.enableOpening?.proved ? range.enableOpening : null, losses));
-      if (kept.length && !(source.raw ? kept.some(sample => sample !== 0) : hasSound(source, first, end))) {
+      if (!(row.segmentCount > 0) && kept.length && !(source.raw ? kept.some(sample => sample !== 0) : hasSound(source, first, end))) {
         if (complete) this.#silent(row, end, effects);
         else this.#unproved(row, end, effects);
-      } else if (kept.length || retained?.leadingUnknown || retained?.trailingUnknown || retained?.missingTailSamples) {
+      } else if (kept.length || retained?.leadingUnknown || retained?.trailingUnknown || retained?.missingTailSamples || row.segmentCount > 0) {
         if (retained?.trailingUnknown && successor) {
           const index = successor.pressSample ?? renderPressCut(source, successor.pressFrames);
           if (index !== null && nativeRawBoundary(successor, index, successor.assignedFrame ?? successor.pressFrames?.frameLow, true) === null) {
@@ -2676,6 +2689,7 @@ export class TurnLedger {
           : !pcm.length && retained ? retained.first
           : source.raw && pcm.length && source.raw.cancelledThrough === relayIndexAt(source, first) ? source.raw.cancelledThrough : first;
         effects.push({type: "draft", ...this.#identity(row), first:keptFirst, end:keptFirst + kept.length, granted: row.granted === true,
+          ...(row.segmentCount > 0 ? {segmentCount: row.segmentCount} : {}),
           frameClock:stamp.frameClock,
           ...renderEnableReport(range?.enableOpening, source.rate),
           reason: reason ?? (manual && !validMapping(source, row.pressFrames) || !validMapping(source, mapping) ? "frame_mapping_unknown" : null),
@@ -2846,6 +2860,98 @@ export class TurnLedger {
       if (!keep && source.raw && nativeErasureEnd(erasure, source)) source.raw.cancelledThrough = Math.max(source.raw.cancelledThrough ?? 0, erasure.rawEnd);
       return keep;
     });
+  }
+
+  activeFloorProgress(sourceId) {
+    const source = this.#sources.get(sourceId);
+    if (!source?.rate) return null;
+    for (const row of this.#rows.values()) {
+      if (row.source !== source || !row.promoted || released(row) || row.interruptedUs !== null) continue;
+      const range = this.#range(row);
+      const start = row.segmentStart ?? range?.first ?? row.armedCount ?? 0;
+      const current = Math.max(0, source.count - start);
+      return {
+        id: row.id,
+        rate: source.rate,
+        latched: row.latched === true,
+        sampleOffset: row.totalSegmentSamples + current,
+      };
+    }
+    return null;
+  }
+
+  // Seamlessly cut a finished bounded segment from a long latched click-to-talk
+  // recording, freeing its earlier PCM from RAM while keeping the open row
+  // contiguous at the exact next sample (zero gap, zero overlap).
+  rolloverLatched(sourceId, segmentSamples) {
+    if (!Number.isSafeInteger(segmentSamples) || segmentSamples <= 0) return null;
+    const source = this.#sources.get(sourceId);
+    if (!source?.rate) return null;
+    const rowsOnSource = [...this.#rows.values()].filter(row => row.source === source);
+    const row = rowsOnSource[0];
+    if (!row || !row.promoted || !row.latched || !row.granted || released(row) || row.interruptedUs !== null) {
+      return null;
+    }
+    const range = this.#range(row);
+    const start = row.segmentStart ?? range?.first ?? null;
+    if (start === null || start < (source.frames[0]?.first ?? 0)) return null;
+    if (source.count - start < segmentSamples) return null;
+    const cutEnd = start + segmentSamples;
+    const pcm = readRange(source, start, cutEnd);
+    if (pcm.length !== segmentSamples) return null;
+    const segmentIndex = row.segmentCount;
+    row.segmentStart = cutEnd;
+    row.segmentCount = segmentIndex + 1;
+    row.totalSegmentSamples += pcm.length;
+    row.coldStart = null;
+    row.coldRenderOpening = null;
+    row.checkpoint = null;
+    row.writing = null;
+    source.frontier = Math.max(source.frontier, cutEnd);
+    this.#pruneBefore(source, cutEnd);
+    return {
+      type: "segment-ready",
+      ...this.#identity(row),
+      groupId: row.id,
+      segmentIndex,
+      first: start,
+      end: cutEnd,
+      rate: source.rate,
+      pcm,
+    };
+  }
+
+  #pruneBefore(source, oldest) {
+    let discard = 0;
+    for (const frame of source.frames) {
+      if (frame.first + frame.pcm.length > oldest) break;
+      this.#bytes -= frame.pcm.byteLength
+        + (frame.recovered ?? []).reduce((bytes, part) => bytes + part.pcm.byteLength, 0);
+      discard++;
+    }
+    if (discard) source.frames.splice(0, discard);
+    const first = source.frames[0]?.first ?? source.count;
+    if (source.render) {
+      source.renderLoss = source.renderLoss.filter(({at}) => at >= first);
+      source.blocks = source.blocks.filter(block => block.first + block.length >= first);
+      const physicalFirst = source.blocks[0]?.firstFrame ?? Infinity;
+      source.missingBlocks = source.missingBlocks.filter(block => block.firstFrame + block.length >= physicalFirst);
+      source.padding = source.padding.filter(block => block.firstFrame + block.length >= physicalFirst);
+      if (source.raw) {
+        const firstBlock = source.blocks.find(block => block.relayFirst !== undefined);
+        const blockRawFirst = firstBlock ? Math.max(0, firstBlock.relayFirst - (firstBlock.sourceGap ?? 0)) : 0;
+        const recoveredRawFirst = source.frames[0]?.recovered?.[0]?.first;
+        const relayFirst = Number.isSafeInteger(recoveredRawFirst)
+          ? Math.min(blockRawFirst, recoveredRawFirst) : blockRawFirst;
+        source.raw.spans = source.raw.spans.filter(span => span.end > relayFirst);
+        source.raw.losses = source.raw.losses.filter(loss => loss.end > relayFirst);
+      }
+    }
+    const obsoleteAnchors = source.anchors.findLastIndex(anchor => anchor.first <= first);
+    if (obsoleteAnchors > 0) source.anchors.splice(0, obsoleteAnchors);
+    source.gaps = source.gaps.filter(at => at >= first);
+    source.skips = source.skips.filter(skip => skip.first >= first);
+    source.holes = source.holes.filter(hole => hole.first >= first);
   }
 
   #reclaim(effects) {

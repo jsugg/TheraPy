@@ -74,7 +74,7 @@ export function mountVoiceDock({input, doc = document, holdTimer = setTimeout,
 
   function promote(mode) {
     gesture.mode = mode;
-    input({type: "promote", id: gesture.id, mode});
+    input({type: "promote", id: gesture.id, mode, latched: Boolean(gesture.latched)});
     render();
   }
 
@@ -147,6 +147,18 @@ export function mountVoiceDock({input, doc = document, holdTimer = setTimeout,
     gesture = null;
     input({type: "interrupt", atUs});
     render();
+  }
+
+  // On benign tab/app hide, a physical press-and-hold cannot receive pointerup/keyup
+  // so it drafts/cancels cleanly, while a latched click-to-talk or hands-free turn
+  // keeps recording until the user returns and clicks Stop.
+  function endPhysicalHoldForHide(atUs = nowUs()) {
+    if (!gesture || gesture.latched || gesture.mode === "hands-free") return false;
+    if (!contact) return false;
+    const mode = gesture.mode;
+    clearContact();
+    endGesture(mode ? "draft" : "cancel", atUs);
+    return true;
   }
 
   function preserveCancellation(cancel) {
@@ -329,6 +341,19 @@ export function mountVoiceDock({input, doc = document, holdTimer = setTimeout,
     return contact && {kind: contact.kind, token: contact.token, startY: contact.startY, pointerType: contact.pointerType};
   }
 
-  return {effect, endGestureForLifecycle, preserveCancellation, startTyping, endpoint: () => endpoint, setEndpoint, setHandsFree,
-    openContact, close() { events.abort();clearContact(); }};
+  function openGesture() {
+    return gesture && {id: gesture.id, mode: gesture.mode, latched: Boolean(gesture.latched)};
+  }
+
+  function isLatched() {
+    return Boolean(gesture?.latched);
+  }
+
+  function hasPhysicalContact() {
+    return Boolean(contact);
+  }
+
+  return {effect, endGestureForLifecycle, endPhysicalHoldForHide, preserveCancellation, startTyping,
+    endpoint: () => endpoint, setEndpoint, setHandsFree, openContact, openGesture, isLatched, hasPhysicalContact,
+    close() { events.abort(); clearContact(); }};
 }

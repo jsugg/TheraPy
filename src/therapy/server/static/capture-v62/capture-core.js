@@ -99,6 +99,8 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
   const METER_STALE_MS = 150;
   const CHECKPOINT_INTERVAL_MS = 2000;
   const FIRST_CHECKPOINT_DELAY_MS = 100;
+  const FLOOR_HEARTBEAT_S = 2.0;
+  const DEFAULT_MANUAL_SEGMENT_S = 540; // 9 min (< 600 s per-segment upload cap)
   // Hands-free onset runs on a 180 Hz high-passed copy, never on the recorded PCM. A turn opens
   // only after sustained voiced windows, louder and longer while a reply plays from the speaker.
   const SPEECH_HPF_HZ = 180;
@@ -192,7 +194,8 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
 
   function postEffect(effect) {
     const arrays = [];
-    if (effect.pcm && (effect.type === "publication" || effect.type === "draft" && !effect.missingPcm?.length)) {
+    if (effect.pcm && (effect.type === "publication" || effect.type === "segment-ready"
+      || effect.type === "draft" && !effect.missingPcm?.length)) {
       const nativeRate = effect.rate;
       const pcm = normalizePcm(effect.pcm, nativeRate);
       const replyMarks = effect.type === "publication"
@@ -243,6 +246,30 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
     clearTimeout(drain.hard);
     clearTimeout(drain.idle);
     deadlines.delete(id);
+  }
+
+  let manualSegmentSeconds = DEFAULT_MANUAL_SEGMENT_S;
+  const floorBeatSent = new Map();
+
+  function observeCaptureProgress(source) {
+    const progress = ledger.activeFloorProgress(source);
+    if (!progress) return;
+    const {id, rate, sampleOffset, latched} = progress;
+    const interval = Math.max(1, Math.round(FLOOR_HEARTBEAT_S * rate));
+    const prev = floorBeatSent.get(id);
+    if (prev === undefined ? sampleOffset > 0 : sampleOffset - prev >= interval) {
+      floorBeatSent.set(id, sampleOffset);
+      postEffect({type: "floor-heartbeat", id, sampleOffset, latched});
+    }
+    if (latched && Number.isFinite(manualSegmentSeconds) && manualSegmentSeconds > 0) {
+      const segmentSamples = Math.max(1, Math.round(manualSegmentSeconds * rate));
+      const segment = ledger.rolloverLatched(source, segmentSamples);
+      if (segment) {
+        // Multi-segment recordings finalize via /voice-segments/, not single-turn WS v2.
+        streams.delete(id);
+        postEffect(segment);
+      }
+    }
   }
 
   function advance(event) {
@@ -299,9 +326,13 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
           armedIds.delete(id);
           handsFreeIds.delete(id);
           tapIds.delete(id);
+          floorBeatSent.delete(id);
         }
       }
       postEffect(effect);
+    }
+    if (event.type === "read" && !effects.some(effect => effect.type === "fault")) {
+      observeCaptureProgress(event.source);
     }
     const pending = new Map(ledger.pendingErasures().map(e => [e.key, e]));
     for (const [key, timer] of erasureDeadlines) if (!pending.has(key)) {
@@ -1593,8 +1624,21 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
         checkpointsEnabled = true;
         return;
       }
+      if (event.type === "flush-checkpoints") {
+        if (checkpointsEnabled) {
+          for (const id of armedIds) {
+            clearTimeout(checkpoints.get(id));
+            checkpoints.delete(id);
+            advance({type: "checkpoint", id, atUs: nowUs()});
+          }
+        }
+        return;
+      }
       if (event.type === "meter-policy") {
         const wasHandsFree = handsFree;
+        if (Number.isFinite(event.segmentSeconds) && event.segmentSeconds > 0) {
+          manualSegmentSeconds = event.segmentSeconds;
+        }
         if (Number.isFinite(event.endpointMs)) endpointUs = event.endpointMs * 1000;
         if (Number.isFinite(event.endpointCapMs)) endpointCapUs = event.endpointCapMs * 1000;
         if (Object.hasOwn(event, "earlyCommitThreshold")) {

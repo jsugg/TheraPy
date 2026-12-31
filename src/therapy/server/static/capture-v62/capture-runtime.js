@@ -172,11 +172,17 @@ export class CaptureRuntime {
     for (const graph of this.#graphs) graph.cutoff(options);
   }
 
-  // A conversation boundary: a hidden page's drain ends; the live graph keeps its stop protocol,
-  // and so does a released turn's tail once the page is visible again.
-  cutoffParked() {
+  // A conversation boundary: a departing page's drain ends; a background reconnect keeps
+  // its released turn's tail draining until proof or the backstop.
+  cutoffParked({departing = false} = {}) {
     for (const graph of this.#graphs) {
-      if (graph.parked && (document.hidden || !graph.hasReleasedTurn)) graph.cutoff();
+      if (graph.parked && (departing || !graph.hasReleasedTurn)) graph.cutoff();
+    }
+  }
+
+  flushCheckpoints() {
+    for (const graph of this.#graphs) {
+      if (!graph.parked) graph.input({type: "flush-checkpoints"});
     }
   }
 
@@ -541,10 +547,12 @@ export class CaptureRuntime {
     }
     const ordinal = this.#dispatch.ordinal(effect.id);
     if (!ordinal || !effect.session || !graph.canPublish(effect)) return;
-    const {id, owner, session, revision, rate, pcm, persona, accountId} = effect;
+    const {id, owner, session, revision, rate, pcm, persona, accountId, segmentCount} = effect;
+    if (segmentCount > 0) this.#dispatch.cancelProvisional(id);
     const onset = this.#dispatch.captureOnset(id);
     const captureMode = this.#dispatch.captureMode(id);
     const candidate = {id, owner, session, ordinal, revision, rate, pcm, persona, accountId, createdAt: Date.now(),
+      ...(segmentCount > 0 ? {segmentCount} : {}),
       ...(onset ? {onset} : {}), ...(captureMode ? {captureMode} : {})};
     const intent = this.#store.storageState === "never-opened"
       ? {...candidate, digest: await pcmDigest(pcm), memoryOnly: true}

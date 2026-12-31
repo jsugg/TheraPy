@@ -124,6 +124,8 @@
       voiceMessageStillProcessing:
         "Voice message — safely received and still processing.",
       voiceMessageUnheard: "Voice message — I could not make out any words.",
+      voiceRecordingInterruptedDraft: "Recording paused by another app — your draft is saved.",
+      handsFreeBackgroundStopped: "Hands-free paused after being quiet in the background.",
       voiceMessageTooLong:
         "Voice message — that ran longer than I can take in at once. "
         + "Could you say it again, a little shorter?",
@@ -601,6 +603,8 @@
       voiceMessageStillProcessing:
         "Mensaje de voz — recibido de forma segura y aún procesándose.",
       voiceMessageUnheard: "Mensaje de voz — no pude distinguir ninguna palabra.",
+      voiceRecordingInterruptedDraft: "Otra app interrumpió la grabación — tu borrador quedó guardado.",
+      handsFreeBackgroundStopped: "Manos libres se pausó tras quedar en silencio en segundo plano.",
       voiceMessageTooLong:
         "Mensaje de voz — se alargó más de lo que puedo escuchar de una vez. "
         + "¿Me lo dices otra vez, un poco más corto?",
@@ -1046,6 +1050,8 @@
       voiceMessageStillProcessing:
         "Mensagem de voz — recebida com segurança e ainda processando.",
       voiceMessageUnheard: "Mensagem de voz — não consegui distinguir nenhuma palavra.",
+      voiceRecordingInterruptedDraft: "Outro app interrompeu a gravação — seu rascunho foi salvo.",
+      handsFreeBackgroundStopped: "Mãos livres pausado após ficar em silêncio em segundo plano.",
       voiceMessageTooLong:
         "Mensagem de voz — foi mais longa do que consigo ouvir de uma vez. "
         + "Pode dizer de novo, um pouco mais curto?",
