@@ -206,9 +206,11 @@
 
   async function queryWaiting() {
     const worker = registration?.waiting;
-    if (!worker || !hadController) return;
+    if (!worker || !navigator.serviceWorker.controller) return;
     const response = await queryWorker(worker, { type: "sw_version" }, SERVER_TIMEOUT_MS);
     if (registration.waiting !== worker || typeof response?.version !== "string") return;
+    // A first visit can be claimed and then receive its next release without navigating.
+    hadController = true;
     const newlyWaiting = waitingWorker !== worker;
     waitingWorker = worker;
     waitingVersion = response.version;

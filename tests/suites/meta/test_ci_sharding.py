@@ -2660,16 +2660,51 @@ def test_installed_update_smoke_requires_both_engines_before_the_browser_plan(tm
     download = _named_step("dom", "Download shard plan")
     assert steps.index(install) < steps.index(smoke) < steps.index(download)
 
-    target = "tests/suites/dom/test_pwa_launch_notice.py::test_launch_announces_a_new_release_once"
+    names = (
+        "test_launch_announces_a_new_release_once",
+        "test_first_open_offers_the_next_release",
+    )
     report = tmp_path / "launch.xml"
     stub = 'uv() { printf "%s\\n" "$@"; return "$UV_RC"; }\n'
-    for engine, cases, status in (
-        ("chromium", "<testcase/>", 0),
-        ("webkit", "<testcase/>", 0),
-        ("webkit", "<testcase><skipped/></testcase>", 0),
-        ("chromium", "", 0),
-        ("webkit", "<testcase/><testcase/>", 0),
-        ("chromium", "<testcase/>", 1),
+    for engine, cases, status, expected_ok in (
+        (
+            "chromium",
+            f'<testcase name="{names[0]}[chromium-v62]"/><testcase name="{names[1]}[chromium-v62]"/>',
+            0,
+            True,
+        ),
+        (
+            "webkit",
+            f'<testcase name="{names[0]}[webkit-v62]"/><testcase name="{names[1]}[webkit-v62]"/>',
+            0,
+            True,
+        ),
+        (
+            "webkit",
+            f'<testcase name="{names[0]}[webkit-v62]"><skipped/></testcase><testcase name="{names[1]}[webkit-v62]"/>',
+            0,
+            False,
+        ),
+        ("chromium", f'<testcase name="{names[0]}[chromium-v62]"/>', 0, False),
+        (
+            "chromium",
+            f'<testcase name="{names[0]}[chromium-v62]"/><testcase name="{names[0]}[chromium-v62]"/>',
+            0,
+            False,
+        ),
+        (
+            "webkit",
+            f'<testcase name="{names[0]}[chromium-v62]"/><testcase name="{names[1]}[webkit-v62]"/>',
+            0,
+            False,
+        ),
+        ("chromium", "", 0, False),
+        (
+            "chromium",
+            f'<testcase name="{names[0]}[chromium-v62]"/><testcase name="{names[1]}[chromium-v62]"/>',
+            1,
+            False,
+        ),
     ):
         report.write_text(f"<testsuite>{cases}</testsuite>")
         result = subprocess.run(
@@ -2681,5 +2716,5 @@ def test_installed_update_smoke_requires_both_engines_before_the_browser_plan(tm
         args = result.stdout.splitlines()
         assert args[:5] == ["run", "--locked", "python", "-m", "pytest"]
         assert f"--junitxml={report}" in args
-        assert args[-1] == f"{target}[{engine}-v62]"
-        assert (result.returncode == 0) == (status == 0 and cases == "<testcase/>"), result.stderr
+        assert args[-2:] == [f"tests/suites/dom/test_pwa_launch_notice.py::{name}[{engine}-v62]" for name in names]
+        assert (result.returncode == 0) == expected_ok, result.stderr

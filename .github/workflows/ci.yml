@@ -388,14 +388,21 @@ jobs:
           ENGINE: ${{ matrix.shard == 1 && 'chromium' || 'webkit' }}
         run: |
           uv run --locked python -m pytest -q --tb=short --junitxml="$RUNNER_TEMP/launch.xml" \
-            "tests/suites/dom/test_pwa_launch_notice.py::test_launch_announces_a_new_release_once[${ENGINE}-v62]"
+            "tests/suites/dom/test_pwa_launch_notice.py::test_launch_announces_a_new_release_once[${ENGINE}-v62]" \
+            "tests/suites/dom/test_pwa_launch_notice.py::test_first_open_offers_the_next_release[${ENGINE}-v62]"
           python3 - <<'PY'
           import os
           import xml.etree.ElementTree as ET
+          engine = os.environ["ENGINE"]
+          expected = {
+              f"test_launch_announces_a_new_release_once[{engine}-v62]",
+              f"test_first_open_offers_the_next_release[{engine}-v62]",
+          }
           report = ET.parse(os.path.join(os.environ["RUNNER_TEMP"], "launch.xml"))
           cases = report.findall(".//testcase")
-          if len(cases) != 1 or cases[0].find("skipped") is not None:
-              raise SystemExit("The launch check must run and pass")
+          names = [case.attrib.get("name") for case in cases]
+          if len(cases) != 2 or set(names) != expected or any(case.find("skipped") is not None for case in cases):
+              raise SystemExit("Both launch checks must run and pass")
           PY
 
       - name: Download shard plan
