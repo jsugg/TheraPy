@@ -84,7 +84,7 @@ def test_input_audio_probe_measures_received_audio_content_free(
 def test_metrics_adapter_emits_tts_request_synthesis_and_realtime_factor(
     metric_calls: list[MetricCall],
 ) -> None:
-    processor = FakeTTS()
+    processor = FakeTTS(name="KokoroTTSService")
     adapter = MetricsFrameAdapter()
 
     async def scenario() -> None:
