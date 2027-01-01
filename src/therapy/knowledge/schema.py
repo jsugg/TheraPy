@@ -51,11 +51,11 @@ NODE_TYPES: tuple[str, ...] = (
 
 # Fluid experiential node types that a stateless extractor can legitimately
 # label interchangeably across sessions (e.g. missing solo rest as a
-# 'preference' in one session and a 'thread' in another). Entity and hard
-# structural types (person, identity_fact, boundary, strength, strategy,
-# thought_record) stay strictly same-type during claim resolution.
+# 'preference' in one session and a 'thread' or 'thought_record' in another).
+# Entity and hard structural types (person, identity_fact, boundary, strength,
+# strategy) stay strictly same-type during claim resolution.
 EXPERIENTIAL_NODE_TYPES: frozenset[str] = frozenset(
-    {"preference", "thread", "pattern", "goal", "value"}
+    {"preference", "thread", "pattern", "goal", "value", "thought_record"}
 )
 
 EDGE_TYPES: tuple[str, ...] = (
