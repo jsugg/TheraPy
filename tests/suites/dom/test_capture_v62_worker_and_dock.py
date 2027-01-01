@@ -575,3 +575,38 @@ def test_opening_text_composer_disarms_pending_gesture_without_draft(
         "cancelled": True,
         "drafts": 0,
     }
+
+
+def test_hide_checkpoint_does_not_invalidate_a_released_turn(static_page: Page) -> None:
+    """Hide between release and publication, while the last microphone buffers are in flight."""
+    assert run_ledger_session(
+        static_page,
+        """
+      sendKey('keydown','Enter',160);holds.shift()();policy(true);
+      await Promise.resolve();
+      for (let first=0; first<3520; first+=160) read(first,first+160);
+      sendKey('keyup','Enter',240);
+      session.input({type:'flush-checkpoints'});
+      for (let first=3520; first<4320; first+=160) read(first,first+160);
+      setFrame(260);
+      await wait(() => effects.some(e=>e.type==='sealed'));
+      return sent.map(({pcm}) => [pcm[0], pcm.at(-1), pcm.length,
+        pcm.every((sample,i) => sample === pcm[0] - i)]);
+    """,
+    ) == [[-2561, -4160, 1600, True]]
+
+
+def test_hidden_recording_keeps_checkpointing_new_speech(static_page: Page) -> None:
+    assert run_ledger_session(
+        static_page,
+        """
+      sendKey('keydown','Enter',100);holds.shift()();policy(true);
+      read(0,8000);
+      await wait(() => checkpoints.length === 1);
+      session.input({type:'flush-checkpoints'});
+      read(8000,16000);
+      await wait(() => checkpoints.some(c => c.raw.end === 16000));
+      const pcm = checkpoints.flatMap(c => Array.from(c.raw.pcm));
+      return [pcm.length,pcm.every((sample,i) => sample === -1601-i),sent.length];
+    """,
+    ) == [14400, True, 0]

@@ -297,6 +297,9 @@ def test_field_ac10_probe_matches_capture_v62_lifecycle_listener() -> None:
         + ";\nconst listeners = "
         + json.dumps(
             {
+                "keepAudioGraphOnHide": _extract_statement(
+                    app_js, r"^function keepAudioGraphOnHide\(\) \{[\s\S]*?^\}"
+                ),
                 "lifecycleVisibility": lifecycle_visibility,
                 "telemetryVisibility": telemetry_visibility,
                 "pagehide": pagehide_listener,
@@ -345,6 +348,10 @@ const hiddenCalls = [];
 globalThis.disconnectConversationForHiddenPage = (event) => { hiddenCalls.push(event.type); };
 globalThis.parkVoiceCaptureForHiddenPage = (event) => { hiddenCalls.push(event.type); };
 globalThis.backgroundCapturePermitted = () => false;
+vm.runInThisContext(listeners.keepAudioGraphOnHide);
+const replyReads = [];
+globalThis.scheduleHiddenReplyRead = () => replyReads.push(["schedule", document.visibilityState]);
+globalThis.stopHiddenReplyRead = () => replyReads.push(["stop", document.visibilityState]);
 globalThis.flushQueuedAudioTurns = () => {};
 globalThis.startBackgroundIdleMonitor = () => {};
 globalThis.stopBackgroundIdleMonitor = () => {};
@@ -400,6 +407,7 @@ document.visibilityState = "visible";
 document.dispatchEvent(new Event("visibilitychange"));
 
 assert.deepEqual(hiddenCalls, ["visibilitychange"]);
+assert.deepEqual(replyReads, [["schedule", "hidden"], ["stop", "visible"]]);
 assert.deepEqual(
   window.__fieldProbe.lifecycleExecutions.map((entry) => entry.state),
   ["hidden", "visible"],

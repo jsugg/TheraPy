@@ -1704,8 +1704,6 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       if (event.type === "flush-checkpoints") {
         if (checkpointsEnabled) {
           for (const id of armedIds) {
-            clearTimeout(checkpoints.get(id));
-            checkpoints.delete(id);
             advance({type: "checkpoint", id, atUs: nowUs()});
           }
         }

@@ -85,7 +85,8 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     focusReturn: null, // element to restore focus to when focus mode closes
     dismissedFocusReflections: new Set(),
     schemeQuery: null,
-    playbackAudio: null,
+    playbackElement: null,
+    get playbackAudio() { return this.playbackSelection?.buffered || this.playbackElement; },
     playbackSelection: null,
     activePlayButton: null,
     conversationSwitching: false,
@@ -166,6 +167,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     ),
     isPlayingArchivedAudibly: (msgEl = null) => {
       const audio = state.playbackAudio;
+      if (state.playbackSelection?.buffered && (!audio.source || audio.context.state !== "running")) return false;
       if (!audio || audio.paused || audio.ended || audio.error || audio.muted || audio.volume <= 0) {
         return false;
       }
@@ -1622,7 +1624,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
   // audio is playing, false if it has none or cannot start (R34: a landing the page
   // never streamed is heard in focus mode before it is acknowledged).
   function playMessage(msgEl, options = {}) {
-    if (!(msgEl instanceof HTMLElement)) return Promise.resolve(false);
+    if (!(msgEl instanceof HTMLElement) || window.TherapyAccountGate?.isHardLocked?.()) return Promise.resolve(false);
     const url = msgEl.dataset.audioUrl
       || msgEl.querySelector("button.play-button")?.dataset.audioUrl;
     if (!url) return Promise.resolve(false);
@@ -1644,7 +1646,119 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
         return Promise.resolve(true);
       }
     }
+    if (document.hidden && replyContext?.state === "running" && state.playbackSelection?.url !== resolvedUrl) {
+      cancelQueuedPlayback({anySession: true, force: true});
+      const selection = createPlaybackSelection(button, resolvedUrl, options);
+      state.playbackSelection = selection;
+      selection.buffered = new BufferedReply(selection, replyContext);
+      return selection.buffered.play();
+    }
     return playAudio(button.dataset.audioUrl, button, options);
+  }
+
+  // Android Chrome can defer even a blob-backed media element until the tab returns.
+  // Use the context unlocked by the send gesture and keep the same selection on return.
+  let replyContext = null;
+  class BufferedReply {
+    constructor(selection, context) {
+      this.selection = selection;
+      this.context = context;
+      this.currentSrc = selection.url;
+      this.offset = Number(selection.button.dataset.resumeAt) || 0;
+      this.completeFromStart = this.offset === 0;
+      this.paused = true;
+      this.ended = false;
+    }
+
+    get duration() { return this.buffer?.duration ?? NaN; }
+    get currentTime() {
+      return this.source ? Math.min(this.duration, this.offset + this.context.currentTime - this.started) : this.offset;
+    }
+
+    pause() {
+      this.request?.abort();
+      this.request = null;
+      this.offset = this.currentTime;
+      this.paused = true;
+      if (this.source) {
+        this.source.onended = null;
+        this.source.stop();
+        this.source.disconnect();
+        this.source = null;
+      }
+      this.selection.intendedToPlay = false;
+      setPlayButton(this.selection.button, false);
+    }
+
+    play() {
+      if (!this.paused) return this.selection.playPromise;
+      if (this.ended) {
+        this.offset = 0;
+        this.ended = false;
+        this.completeFromStart = true;
+      }
+      this.paused = false;
+      this.selection.awaitingLoad = !this.buffer;
+      this.selection.intendedToPlay = true;
+      this.request = new AbortController();
+      this.selection.playPromise = this.start(this.request);
+      return this.selection.playPromise;
+    }
+
+    async start(request) {
+      const selection = this.selection;
+      const timer = setTimeout(() => request.abort(), 15000);
+      try {
+        if (!this.buffer) {
+          const response = await fetch(selection.url, {signal: request.signal});
+          if (!response.ok) throw new Error("Reply audio unavailable");
+          const decoded = await this.context.decodeAudioData(await response.arrayBuffer());
+          if (request !== this.request) return false;
+          this.buffer = decoded;
+        }
+        if (this.request !== request || state.playbackSelection !== selection) return false;
+        if (request.signal.aborted || !selection.intendedToPlay || window.TherapyAccountGate?.isHardLocked?.()
+            || this.context.state !== "running" || !selection.button.isConnected) {
+          this.pause();
+          return false;
+        }
+        const source = this.context.createBufferSource();
+        source.buffer = this.buffer;
+        source.connect(this.context.destination);
+        this.started = this.context.currentTime;
+        this.source = source;
+        selection.awaitingLoad = false;
+        delete selection.button.dataset.resumeAt;
+        source.onended = () => {
+          if (this.source !== source || state.playbackSelection !== selection) return;
+          source.disconnect();
+          this.source = null;
+          this.offset = this.duration;
+          this.ended = this.paused = true;
+          finalizeEndedPlayback(this, selection, {
+            wasIntended: selection.intendedToPlay, finishedButton: selection.button,
+          });
+        };
+        source.start(0, this.offset);
+        state.activePlayButton = selection.button;
+        setPlayButton(selection.button, true);
+        // Scheduling a source does not mean the audio clock has advanced.
+        while (this.source === source && this.context.currentTime === this.started && !request.signal.aborted) {
+          await new Promise(resolve => setTimeout(resolve, 20));
+        }
+        if (this.source !== source) return false;
+        if (request.signal.aborted) {
+          this.pause();
+          return false;
+        }
+        return this.context.state === "running";
+      } catch {
+        if (this.request === request) this.pause();
+        return false;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
   }
 
   function createPlaybackSelection(button, resolvedUrl, {
@@ -1672,11 +1786,18 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
   function playAudio(url, button, options = {}) {
     if (window.TherapyAccountGate?.isHardLocked?.()) return Promise.resolve(false);
     state.pendingReboundEnd = null;
-    const audio = sharedPlaybackAudio();
     const resolvedUrl = new URL(url, document.baseURI).href;
     silenceLiveReply();
     if (state.speaking) interruptLiveSpeaking();
     else endLiveSpeaking();
+    const buffered = state.playbackSelection?.buffered;
+    if (buffered && buffered.currentSrc === resolvedUrl) {
+      if (buffered.paused) return buffered.play();
+      buffered.pause();
+      return Promise.resolve(false);
+    }
+    if (buffered) cancelQueuedPlayback({anySession: true, force: true});
+    const audio = sharedPlaybackAudio();
     if (!audio.paused && !audio.ended && state.playbackSelection?.button === button && audio.src === resolvedUrl) {
       state.playbackSelection.intendedToPlay = false;
       audio.pause();
@@ -1846,6 +1967,23 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
   function seekAudio(url, button, target = {}) {
     if (!url || !(button instanceof HTMLButtonElement)) return Promise.resolve(false);
     state.pendingReboundEnd = null;
+    const buffered = state.playbackSelection?.buffered;
+    if (buffered?.selection.button === button && buffered.buffer) {
+      const playing = !buffered.paused;
+      buffered.pause();
+      buffered.offset = resolveSeekSeconds(buffered.duration, target);
+      buffered.completeFromStart = buffered.offset === 0;
+      buffered.ended = buffered.offset >= buffered.duration;
+      window.VoiceWave?.paintProgress?.(button, buffered.offset / buffered.duration);
+      if (buffered.ended) {
+        finalizeEndedPlayback(buffered, buffered.selection, {
+          wasIntended: false, finishedButton: button, skipped: true,
+        });
+        return Promise.resolve(false);
+      }
+      return playing ? buffered.play() : Promise.resolve(false);
+    }
+    if (buffered) cancelQueuedPlayback({anySession: true, force: true});
     const audio = sharedPlaybackAudio();
     const resolvedUrl = new URL(url, document.baseURI).href;
     const wasLiveSelf = button === liveButton();
@@ -2018,14 +2156,20 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     if (state.activePlayButton === selection.button) state.activePlayButton = null;
     if (audio) {
       audio.pause();
-      audio.removeAttribute("src");
-      audio.load();
+      if (!selection.buffered) {
+        audio.removeAttribute("src");
+        audio.load();
+      }
     }
   }
 
   function releasePlayback() {
     cancelQueuedPlayback({ anySession: true, force: true });
     stopPlayback();
+    if (replyContext) {
+      void replyContext.close().catch(() => {});
+      replyContext = null;
+    }
   }
 
   function setupSessionPlaybackListeners() {
@@ -2227,13 +2371,15 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     return { readyState, networkState, currentTime, seeking, duration, paused, error: audio.error?.code };
   }
 
-  function finalizeEndedPlayback(audio, selection, { wasIntended, finishedButton, previousWasVisible } = {}) {
+  function finalizeEndedPlayback(audio, selection, { wasIntended, finishedButton, previousWasVisible, skipped } = {}) {
     if (selection) {
       selection.intendedToPlay = false;
       delete selection.endedWhileScrubbing;
     }
     if (selection?.url === audio.currentSrc && !selection.wasInaudible && wasIntended) {
-      window.PresentationReceipts?.audioCompleted(selection.button.closest(".msg"), audio);
+      const node = selection.button.closest(".msg");
+      if (!selection.buffered) window.PresentationReceipts?.audioCompleted(node, audio);
+      else if (audio.completeFromStart) window.PresentationReceipts?.bufferedAudioCompleted?.(node);
     }
     const endedTurnId = selection?.button?.closest(".msg")?.dataset?.turnId ?? null;
     const endedAudible = Boolean(selection?.url === audio.currentSrc && !selection.wasInaudible && wasIntended);
@@ -2246,6 +2392,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
         sessionId: selection?.sessionId ?? null,
         turnId: endedTurnId,
         audible: endedAudible,
+        skipped,
       },
     }));
     if (!selection || !wasIntended || selection.url !== audio.currentSrc) return;
@@ -2275,6 +2422,12 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
   let playbackAudioPrimed = false;
 
   function primePlaybackAudio() {
+    if (/Android/.test(navigator.userAgent) && window.AudioContext) {
+      try {
+        replyContext ??= new AudioContext({latencyHint: "playback"});
+        if (replyContext.state === "suspended") void replyContext.resume().catch(() => {});
+      } catch { /* Keep the media element on devices without Web Audio. */ }
+    }
     if (playbackAudioPrimed || state.playbackSelection) return;
     const audio = sharedPlaybackAudio();
     if (!audio || audio.currentSrc || audio.src) {
@@ -2378,7 +2531,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     audio.addEventListener("loadedmetadata", readDuration);
     audio.addEventListener("durationchange", readDuration);
     document.body.appendChild(audio);
-    state.playbackAudio = audio;
+    state.playbackElement = audio;
     return audio;
   }
 

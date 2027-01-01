@@ -159,5 +159,8 @@
     if (turn.ownerGeneration) presentTurn(turn, "audio_completed");
   }
 
-  window.PresentationReceipts = Object.freeze({ enabled, onset, watch, audioCompleted, liveAudioCompleted });
+  window.PresentationReceipts = Object.freeze({
+    enabled, onset, watch, audioCompleted, liveAudioCompleted,
+    bufferedAudioCompleted: node => present(node, "audio_completed"),
+  });
 })();

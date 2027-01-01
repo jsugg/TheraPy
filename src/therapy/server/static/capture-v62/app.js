@@ -750,6 +750,8 @@ function setOpenSession(sessionId) {
   const nextSessionId = sessionId || null;
   if (openSessionId !== nextSessionId) {
     if (openSessionId !== null) {
+      stopHiddenReplyRead();
+      pendingSpokenReplies.clear();
       window.Companion?.releasePlayback?.();
       owedArchivedReplyQueue.length = 0;
       queuedArchivedReplyKeys.clear();
@@ -778,6 +780,7 @@ function setOpenSession(sessionId) {
     backfillAudioTurnSessionId(openSessionId);
     backfillQueuedMessageSessionId(openSessionId);
     captureRuntime?.bind(conversationOwnershipToken, openSessionId);
+    scheduleHiddenReplyRead();
     if (matchingInFlightVoiceUploads().length === 0) {
       let releasedBarrier = false;
       for (const entry of queuedMessages) {
@@ -2635,10 +2638,97 @@ const pendingHiddenLandingWaiters = new Map();
 let currentlyPlayingArchivedKey = null;
 let drainingArchivedReplies = false;
 
+// A background peer can stop delivering events before it reports a disconnect.
+// Only look for replies to this page's recent sends in the current conversation.
+const pendingSpokenReplies = new Map();
+let replyReadTimer = null;
+let replyRead = null;
+
+function pruneSpokenReplies() {
+  for (const [key, pending] of pendingSpokenReplies) {
+    if (pending.until <= Date.now() || (pending.generation && pending.generation !== activeTranscriptGeneration)) {
+      pendingSpokenReplies.delete(key);
+    }
+  }
+}
+
+function expectSpokenReply(id) {
+  pruneSpokenReplies();
+  pendingSpokenReplies.set(id, {
+    generation: activeTranscriptGeneration, until: Date.now() + REPLY_VOICE_HORIZON_MS,
+  });
+  scheduleHiddenReplyRead();
+}
+
+function stopHiddenReplyRead() {
+  clearTimeout(replyReadTimer);
+  replyReadTimer = null;
+  replyRead?.abort();
+  replyRead = null;
+}
+
+function scheduleHiddenReplyRead() {
+  if (replyReadTimer !== null || replyRead || !document.hidden || !openSessionId
+      || isHardLocked() || backgroundIdleDeparted || !pendingSpokenReplies.size) return;
+  replyReadTimer = setTimeout(readHiddenReplies, DURABLE_VOICE_RECONCILE_INTERVAL_MS);
+}
+
+async function readHiddenReplies() {
+  replyReadTimer = null;
+  pruneSpokenReplies();
+  if (!document.hidden || !openSessionId || isHardLocked() || backgroundIdleDeparted
+      || !pendingSpokenReplies.size) return;
+  if (!speakerOverride || pauseSilencesReply || userSpeaking || window.Companion?.isPlayingArchived?.()
+      || window.Companion?.hasActiveLiveSpeaking?.()) {
+    scheduleHiddenReplyRead();
+    return;
+  }
+  const session = openSessionId;
+  const view = conversationViewGeneration;
+  const generation = activeTranscriptGeneration;
+  const controller = transcriptReadLifetime(session);
+  replyRead = controller;
+  const timer = setTimeout(() => controller.abort(), DURABLE_VOICE_STATUS_TIMEOUT_MS);
+  try {
+    // REST can return the words before the audio without an audio_pending flag.
+    // Name that row on subsequent delta reads even after its words are drawn.
+    const answers = [...pendingSpokenReplies.values()].map(p => p.answerId).filter(Boolean);
+    const detail = await readConversationChanges(session, {
+      turns: answers, signal: controller.signal, cache: "no-store",
+    });
+    if (controller.signal.aborted || openSessionId !== session || view !== conversationViewGeneration
+        || generation !== activeTranscriptGeneration || isHardLocked() || !document.hidden || backgroundIdleDeparted
+        || !speakerOverride || pauseSilencesReply) return;
+    pruneSpokenReplies();
+    const turns = (detail.turns || []).filter(turn => turn.session_id === session);
+    for (const turn of turns) {
+      if (turn.role === "user") noteOwedUserRowId(turn.client_turn_id, turn.id);
+    }
+    const questions = new Set([...pendingSpokenReplies.values()].map(p => p.rowId).filter(Boolean));
+    const owed = turns.filter(turn => turn.role === "user"
+      ? pendingSpokenReplies.has(turn.client_turn_id)
+      : questions.has(turn.answers_turn_id)
+        || turn.reply_to_voice_turn_ids?.some(id => pendingSpokenReplies.has(id)));
+    reconcileCanonicalVoiceTurns(owed);
+  } catch {
+    // The next read or peer recovery can still deliver the answer.
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+    if (replyRead === controller) replyRead = null;
+    scheduleHiddenReplyRead();
+  }
+}
+
 function noteOwedUserRowId(clientTurnId, rowId) {
   if (!clientTurnId || !Number.isSafeInteger(Number(rowId))) return;
   if (thisPageOwedClientTurnIds.has(clientTurnId)) {
     rememberBounded(thisPageOwedUserRowIds, Number(rowId));
+    const pending = pendingSpokenReplies.get(clientTurnId);
+    if (pending) {
+      pending.generation ??= activeTranscriptGeneration;
+      pending.rowId = Number(rowId);
+    }
   }
 }
 
@@ -3199,8 +3289,15 @@ function noteDurableAssistantTurn(msg) {
     const bubble = messageForTurn(msg.session_id, msg.id);
     if (bubble) bubble.dataset.answersTurnId = String(msg.answers_turn_id);
   }
-  if (!msg.has_audio || msg.session_id !== openSessionId) return;
-  if (!isOwedAssistantTurn(msg)) return;
+  if (msg.session_id !== openSessionId || !isOwedAssistantTurn(msg)) return;
+  for (const [id, pending] of pendingSpokenReplies) {
+    if (msg.reply_to_voice_turn_ids?.includes(id)
+        || (pending.rowId && msg.answers_turn_id === pending.rowId)) {
+      if (msg.has_audio) pendingSpokenReplies.delete(id);
+      else pending.answerId = msg.id;
+    }
+  }
+  if (!msg.has_audio) return;
   if (!enqueueOwedArchivedReply(msg.session_id, msg.id, msg.owner_generation)) return;
   if (!liveReplySoundingForTurn(msg.session_id, msg.id)) {
     void drainOwedArchivedReplies();
@@ -3225,11 +3322,13 @@ function notifyHiddenLandingWaiters() {
 }
 
 document.addEventListener("therapy:archived-playback-ended", (event) => {
-  const { sessionId, turnId, audible } = event.detail || {};
+  const { sessionId, turnId, audible, skipped } = event.detail || {};
   currentlyPlayingArchivedKey = null;
-  if (audible && sessionId && turnId) {
+  if ((audible || skipped) && sessionId && turnId) {
     const key = playoutTurnKey(sessionId, activeTranscriptGeneration || "", turnId);
-    if (key) {
+    if (key && skipped) {
+      rememberBounded(userSuppressedReplyKeys, key);
+    } else if (key) {
       rememberBounded(archivedAudibleStarted, key);
       rememberBounded(archivedAudibleCompleted, key);
       queuedArchivedReplyKeys.delete(key);
@@ -6092,7 +6191,7 @@ function createRenderCaptureGraph() {
   };
   graph.ledger = captureRuntime.graph({worker, producer: "render", tailMs: RENDER_TAIL_MS,
     pushToTalk: () => pushToTalk,
-    allowBackgroundCapture: backgroundCapturePermitted,
+    allowBackgroundCapture: keepAudioGraphOnHide,
     admit: intent => admitNativeGesture(graph, intent),
     streamCapture: () => voiceStreamCapture(graph),
     onInput: event => applyNativeInput(graph, event),
@@ -6146,7 +6245,7 @@ function createTrackProcessorCaptureGraph() {
   };
   graph.ledger = captureRuntime.graph({worker, producer:"native-marked", tailMs:RENDER_TAIL_MS,
     pushToTalk: () => pushToTalk,
-    allowBackgroundCapture: backgroundCapturePermitted,
+    allowBackgroundCapture: keepAudioGraphOnHide,
     admit: intent => admitNativeGesture(graph, intent),
     streamCapture: () => voiceStreamCapture(graph),
     onInput: event => applyNativeInput(graph, event),
@@ -8593,6 +8692,8 @@ function notifyOwnerLeftServer(ownerPeer, pendingTurnIds = [], sequence = connec
 }
 
 function disconnectConversationForHiddenPage(event) {
+  stopHiddenReplyRead();
+  pendingSpokenReplies.clear();
   captureRuntime?.stopPosting();
   if (peerConnectionId || connectionAttempt || Reconnect.recovering) conversationInterruptedByHide = true;
   if (hiddenPageDisconnect) return hiddenPageDisconnect;
@@ -9555,7 +9656,7 @@ async function connect(
           const cid = msg.client_turn_id || msg.turn_id;
           const rowId = Number.isSafeInteger(msg.id) ? msg.id : (Number.isSafeInteger(msg.row_id) ? msg.row_id : null);
           if (cid && rowId !== null && thisPageOwedClientTurnIds.has(cid)) {
-            rememberBounded(thisPageOwedUserRowIds, rowId);
+            noteOwedUserRowId(cid, rowId);
           }
         }
         if (msg.role === "user" && !msg.turn_id) captureRuntime.noteStored(msg.session_id ?? openSessionId);
@@ -10202,6 +10303,7 @@ function sendText(value = $("text").value, waiting = null, existingClientTurnId 
   // speaker control's current state before the ordered user_text message.
   sendSpeakerOverride();
   channel.send(JSON.stringify({ type: "user_text", text, client_turn_id: clientTurnId }));
+  expectSpokenReply(clientTurnId);
   Turn.send(); // typed turns skip capture: the text exists, then it is away
   // A message that waited already has its place in the transcript; drawing a
   // second one would show the owner their sentence twice for being patient.
@@ -14059,6 +14161,17 @@ Turn.subscribe(() => {
   }
 });
 
+// Closing the last input on Android can switch an ongoing reply from call to media
+// volume. Keep the existing graph through release and playback. The dock still
+// disables its input after the tail and the manual sender stays detached.
+function keepAudioGraphOnHide() {
+  if (backgroundCapturePermitted()) return true;
+  return /Android/.test(navigator.userAgent) && !isHardLocked() && !backgroundIdleDeparted
+    && !hangUpInProgress() && micTrack?.readyState === "live" && ledgerCapture(captureGraph)
+    && !nativeGesture && !captureActive && !voiceInputRequested && !captureGraph.ledger.waitingForMicrophone
+    && (hasNativeReleasedTurn() || hasActiveBackgroundProgress());
+}
+
 function backgroundCapturePermitted() {
   return Boolean(
     !isHardLocked()
@@ -14204,6 +14317,8 @@ window.addEventListener("pagehide", () => userSpeakingEnded(userSpeaking?.turnId
 document.addEventListener("therapy:covered", (event) => {
   if (event?.detail?.visualOnly === true) return;
   stopBackgroundIdleMonitor();
+  stopHiddenReplyRead();
+  pendingSpokenReplies.clear();
   owedArchivedReplyQueue.length = 0;
   queuedArchivedReplyKeys.clear();
   interruptLivePlayout();
@@ -14308,11 +14423,12 @@ function parkVoiceCaptureForHiddenPage(event) {
 
 document.addEventListener("visibilitychange", event => {
   if (document.hidden) {
-    if (!backgroundCapturePermitted()) {
+    if (!keepAudioGraphOnHide()) {
       parkVoiceCaptureForHiddenPage(event);
     }
     flushQueuedAudioTurns();
     captureRuntime?.flushCheckpoints?.();
+    scheduleHiddenReplyRead();
     void telemetry.flush();
     if (pc || peerConnectionId || connectionAttempt || Reconnect.recovering || backgroundCapturePermitted()) {
       startBackgroundIdleMonitor();
@@ -14320,6 +14436,7 @@ document.addEventListener("visibilitychange", event => {
     return;
   }
   stopBackgroundIdleMonitor();
+  stopHiddenReplyRead();
   const interrupted = conversationInterruptedByHide || backgroundIdleDeparted;
   conversationInterruptedByHide = false;
   backgroundIdleDeparted = false;
@@ -15253,6 +15370,7 @@ function applyNativeInput(graph, event) {
       if (type === "release") {
         if (!blocked) {
           rememberBounded(thisPageOwedClientTurnIds, id);
+          expectSpokenReply(id);
           if (stagedRecordingSegments.has(id)) beginSegmentedUploadBarrier(id, openSessionId);
         }
         row.releaseUs = event.atUs ?? captureClockUs();

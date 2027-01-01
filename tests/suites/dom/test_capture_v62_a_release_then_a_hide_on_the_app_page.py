@@ -32,6 +32,7 @@ from tests.suites.dom.ramp_microphone import (
 from tests.suites.dom.render_relay import (
     RENDER_RELAY,
     frame_turn_input,
+    render_end_evidence,
     render_inputs,
     render_sources,
     resolved_mapping,
@@ -760,7 +761,8 @@ def test_worklet_press_after_release_then_hang_up_sends_released_turn_first(app:
 
 def _hang_up_behind_release(app: AppHarness, producer: str) -> None:
     if producer == "worklet":
-        open_worklet_ramp(app)
+        app.page.add_init_script(RENDER_RELAY)
+        open_worklet_ramp(app, device_rate=RATE)
         connect_worklet_ramp(app)
     else:
         app.page.add_init_script(RAMP_MICROPHONE)
@@ -848,7 +850,10 @@ def _hang_up_behind_release(app: AppHarness, producer: str) -> None:
     assert named == [a_id], ("the hang-up did not name A", evidence)
     assert ramp, ("A holds none of its audio", evidence)
     if producer == "worklet":
-        first, _ = assert_render_span(a_audio, stop=released_at, manual_tail=True)
+        first, last = assert_render_span(
+            a_audio, stop=released_at, manual_tail=True, frame_end=render_end_evidence(app, a_id, a_audio),
+        )
+        assert last >= released_at - RENDER_QUANTUM, evidence
         assert first == 1, evidence
         return
     located = locate_with_whole_buffer_inserts(a_audio, [-index for index in range(ramp[0], ramp[-1] + 1)])
