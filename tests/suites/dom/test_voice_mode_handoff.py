@@ -47,7 +47,16 @@ def test_manual_hold_keeps_its_audio_behind_pending_hands_free(
         use_capture_kind(app, producer)
     # Keep WebKit's MediaDevices wrapper alive with the synthetic getUserMedia installed on it.
     page.evaluate("() => { window.__testMediaDevices = navigator.mediaDevices; }")
-    page.evaluate(RAMP_MICROPHONE)
+    linux_webkit = (
+        sys.platform == "linux"
+        and page.context.browser is not None
+        and page.context.browser.browser_type.name == "webkit"
+    )
+    microphone = RAMP_MICROPHONE
+    if linux_webkit:
+        # WPE attenuates quiet speech across a 16 kHz MediaStream feeding the device-rate worklet.
+        microphone = microphone.replace("new AudioContext({ sampleRate: RATE })", "new AudioContext()", 1)
+    page.evaluate(microphone)
     page.evaluate("""() => {
         addEventListener("keydown", () => {
             void __rampMic.context.resume();
@@ -64,6 +73,8 @@ def test_manual_hold_keeps_its_audio_behind_pending_hands_free(
         timeout=15_000,
     )
     assert page.evaluate("() => navigator.mediaDevices === __testMediaDevices && __rampMic.requests > 0")
+    if linux_webkit:
+        assert page.evaluate("() => __rampMic.context.sampleRate === captureGraph.ledger.renderContext.sampleRate")
     app.receive({
         "type": "session", "session_id": "test-session", "turns": [], "resumed": False,
         "voice_intakes": [], "capabilities": ["voice_turn_upload_v1"],
@@ -115,12 +126,7 @@ def test_manual_hold_keeps_its_audio_behind_pending_hands_free(
         raise
     page.click("#focus-exit")
     expect(page.locator("#focus-mode")).to_be_hidden()
-    use_keyboard = (
-        sys.platform == "linux"
-        and page.context.browser is not None
-        and page.context.browser.browser_type.name == "webkit"
-    )
-    if use_keyboard:
+    if linux_webkit:
         # Linux Playwright WPE WebKit crashes WPEWebProcess on synthetic mouse.up() after setPointerCapture().
         page.locator("#mic").focus()
         page.keyboard.down(" ")
@@ -132,7 +138,7 @@ def test_manual_hold_keeps_its_audio_behind_pending_hands_free(
         page.evaluate("() => speak(16000)")
         page.wait_for_function("() => window.played", timeout=12_000)
     finally:
-        if use_keyboard:
+        if linux_webkit:
             page.keyboard.up(" ")
         else:
             page.mouse.up()
