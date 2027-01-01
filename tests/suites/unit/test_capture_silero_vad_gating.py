@@ -1,23 +1,18 @@
-import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
+
+from tests.utils.node_contract import check_node_tests
 
 pytestmark = pytest.mark.unit
 
 
 def test_capture_silero_vad_gating() -> None:
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("requires the host Node runtime")
     runner = Path(__file__).with_name("capture_silero_vad_gating.mjs")
-    result = subprocess.run(
-        [node, "--test", str(runner)],
-        cwd=runner.parents[3],
-        capture_output=True,
-        text=True,
-        timeout=300,
-        check=False,
+    check_node_tests(
+        runner, 58, timeout=300, cwd=runner.parents[3],
+        required=tuple(
+            f"16 kHz: {name} opens at its first voiced frame and the turn is the input, byte for byte"
+            for name in ("one_sentence_16k.wav", "dia-largo.wav", "hola-alder.wav")
+        ),
     )
-    assert result.returncode == 0, result.stdout + result.stderr

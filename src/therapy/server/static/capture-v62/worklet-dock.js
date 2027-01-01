@@ -33,6 +33,10 @@
     startTyping,
     endpoint: () => state.endpoint,
     setEndpoint,
+    setHandsFree,
+    isLatched: () => ["latched", "stopping-latched", "stopping-latched-key"].includes(state.phase),
+    hasPhysicalContact: () => ["pending", "held", "pending-key", "held-key"].includes(state.phase),
+    endPhysicalHoldForHide,
     // The page's lifecycle is no longer read here. `app.js` owns the single
     // `visibilitychange` listener because it also decides when the recording is
     // released, and while both files listened, which of those two happened first
@@ -170,6 +174,25 @@
     clearGestureTimers();
     resetGesture();
     renderListening();
+  }
+
+  function endPhysicalHoldForHide() {
+    if (!elements.halo) return false;
+    if (["latched", "stopping-latched", "stopping-latched-key"].includes(state.phase) || state.handsFreeTurn) {
+      return false;
+    }
+    if (["held", "held-key"].includes(state.phase)) {
+      emitStop(false, true);
+      clearGestureTimers();
+      resetGesture();
+      renderListening();
+      return true;
+    }
+    if (["pending", "pending-key"].includes(state.phase)) {
+      cancelGesture();
+      return true;
+    }
+    return false;
   }
 
   function endGestureForLifecycle() {
@@ -334,22 +357,29 @@
     stopTyping();
   }
 
+  function setHandsFree(enabled) {
+    const next = Boolean(enabled);
+    if (next === state.handsFree) return;
+    state.handsFree = next;
+    // Leaving hands-free sends anything the user already said; switching modes from a manual hold cancels it.
+    if (!next && state.handsFreeTurn) emitStop(false);
+    else if (["held", "held-key", "latched", "stopping-latched", "stopping-latched-key"].includes(state.phase)) {
+      emitStop(true);
+    } else if (["pending", "pending-key"].includes(state.phase)) {
+      dispatch("therapy:voice-disarm", {});
+    }
+    state.handsFreeTurn = false;
+    state.heardVoice = false;
+    endRefusedTurn();
+    resetGesture();
+    elements.handsFree?.setAttribute("aria-pressed", String(state.handsFree));
+    elements.halo?.classList.toggle("hands-free", state.handsFree);
+    renderListening();
+  }
+
   function wireHandsFree() {
     elements.handsFree.addEventListener("click", () => {
-      state.handsFree = !state.handsFree;
-      // Leaving either mode abandons whatever turn it had open — a held gesture
-      // or a hands-free turn the voice detector had started.
-      if (state.handsFreeTurn
-          || ["held", "held-key", "latched", "stopping-latched", "stopping-latched-key"].includes(state.phase)) emitStop(true);
-      else if (["pending", "pending-key"].includes(state.phase)) {
-        dispatch("therapy:voice-disarm", {});
-      }
-      state.handsFreeTurn = false;
-      state.heardVoice = false;
-      endRefusedTurn();
-      resetGesture();
-      elements.handsFree.setAttribute("aria-pressed", String(state.handsFree));
-      elements.halo.classList.toggle("hands-free", state.handsFree);
+      setHandsFree(!state.handsFree);
       dispatch("therapy:hands-free", { enabled: state.handsFree });
       renderListening();
     });

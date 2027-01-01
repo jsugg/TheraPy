@@ -3304,7 +3304,7 @@ def test_r14_dispatch_concurrency_sources_formats_and_language_contracts(
     with monkeypatch.context() as mp:
         _reset_app_singletons()
         mp.setenv("THERAPY_DATA_DIR", str(d_http))
-        data_h = DataSovereignty(d_http)
+        data_h = DataSovereignty(d_http, model=server_app._model())  # pyright: ignore[reportPrivateUsage]
         s1 = data_h.store.create_session()
         s2 = data_h.store.create_session()
 
@@ -3325,6 +3325,7 @@ def test_r14_dispatch_concurrency_sources_formats_and_language_contracts(
             context=_MinCtx(),  # type: ignore[arg-type]
             responder=_OkResp(),
         )
+        assert server_app._model() is svc_h.model  # pyright: ignore[reportPrivateUsage]
         mp.setattr(server_app, "_text_turn_service", lambda: svc_h)
         mp.setattr(server_app, "_prewarm_done", True)
         orig_hold = data_h.store.hold_responder_handoff

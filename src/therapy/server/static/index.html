@@ -23,7 +23,7 @@
       try { if (localStorage.getItem("appearance") === "light") apply("light"); } catch { /* Dark. */ }
     })();
   </script>
-  <meta name="therapy-shell-version" content="therapy-shell-v112">
+  <meta name="therapy-shell-version" content="therapy-shell-v115">
   <title>TheraPy</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
@@ -515,7 +515,7 @@
            opening one would announce its name as if it had just been said. -->
       <h2 id="session-title" class="session-heading" hidden></h2>
       <main id="chat" aria-live="polite" data-i18n-aria="conversation"></main>
-      <p id="talk-hint" class="talk-hint" data-i18n="talk" aria-hidden="true">Hold to talk</p>
+      <p id="talk-hint" class="talk-hint" data-i18n="talk" data-i18n-desktop="talkDesktop" aria-hidden="true">Hold to talk</p>
       <!-- `aria-busy` on the transcript silences its own live region while the
            skeletons are up, so the one polite load message goes out here. -->
       <p id="transcript-status" class="sr-only" role="status" aria-live="polite"></p>

@@ -101,6 +101,7 @@ def test_the_hidden_page_teardown_names_the_unacknowledged_turn(
                 configurable: true, value: "hidden",
             });
             document.dispatchEvent(new Event("visibilitychange"));
+            window.dispatchEvent(new Event("pagehide"));
         }"""
     )
 

@@ -84,6 +84,7 @@ export class CaptureRuntime {
   #captureOnset;
   #joined = false;
   #meterPolicy = null;
+  #segmentUploadEnabled = false;
   #checkTurn;
   #turnChecks = new Map();
   #breaker = {failures: 0, retryAt: 0, trial: false};
@@ -124,6 +125,11 @@ export class CaptureRuntime {
       const [available, prior] = await Promise.all([this.#store.ready, legacy]);
       if (this.#closed) return false;
       const durable = available ? await this.#store.publications() : null;
+      for (const intent of durable ?? []) {
+        if (!intent.attempted && !intent.explicit) {
+          intent.resumeReleased = await this.#store.canResumeReleased(intent);
+        }
+      }
       const {storageState} = this.#store;
       if (this.#closed) return false;
       if (storageState === "lost") this.#dispatch.fenceAutomatic();
@@ -135,7 +141,7 @@ export class CaptureRuntime {
         ...intent, passed: intent.attempted && Date.now() - intent.firstRenderWallMs >= this.#resolutionBudgetMs,
       })) ?? null;
       if (Array.isArray(prior)) for (const intent of eligible ?? []) {
-        if (!intent.explicit && !intent.manualOnly && intent.attempted) {
+        if (!intent.explicit && !intent.manualOnly && (intent.attempted || intent.resumeReleased)) {
           const {id, owner, session, createdAt, firstRenderWallMs, failed, captureMode} = intent;
           this.#onEffect({type: "publication-restored", id, owner, session, createdAt, firstRenderWallMs, failed,
             captureMode});
@@ -172,6 +178,19 @@ export class CaptureRuntime {
   cutoffParked() {
     for (const graph of this.#graphs) {
       if (graph.parked && (document.hidden || !graph.hasReleasedTurn)) graph.cutoff();
+    }
+  }
+
+  flushCheckpoints() {
+    for (const graph of this.#graphs) {
+      if (!graph.parked) graph.input({type: "flush-checkpoints"});
+    }
+  }
+
+  setSegmentUploadEnabled(enabled) {
+    this.#segmentUploadEnabled = enabled === true;
+    for (const graph of this.#graphs) {
+      if (!graph.parked) graph.input({type: "segment-policy", enabled: this.#segmentUploadEnabled});
     }
   }
 
@@ -260,6 +279,7 @@ export class CaptureRuntime {
     });
     this.#graphs.add(graph);
     if (this.#meterPolicy) graph.input({type: "meter-policy", ...this.#meterPolicy});
+    if (this.#segmentUploadEnabled) graph.input({type: "segment-policy", enabled: true});
     return graph;
   }
 
@@ -323,6 +343,10 @@ export class CaptureRuntime {
   retry(id, manual) { return this.#dispatch.retry(id, manual); }
 
   letOthersPass(id) { if (this.#dispatch.letOthersPass(id)) this.pump(); }
+
+  blocksRecovery(id, record, waitingForReplay) {
+    return this.#dispatch.blocksRecovery(id, record, waitingForReplay);
+  }
 
   draining(id) { return this.#dispatch.draining(id); }
 
@@ -413,6 +437,10 @@ export class CaptureRuntime {
 
   #effect(graph, effect, streamCapture) {
     switch (effect.type) {
+      case "segment-ready": {
+        this.#dispatch.cancelProvisional(effect.id);
+        break;
+      }
       case "publication": {
         const job = {graph, effect, streamCapture, intent: null};
         this.#jobs.set(effect.id, job);
@@ -432,7 +460,7 @@ export class CaptureRuntime {
           else graph.releaseCard(effect.id);
         }
         const ids = effect.ids ?? [effect.id];
-        if (kept && wasReleased({effect})) this.#handOver(ids);
+        if (kept && wasReleased({effect}) && !effect.segmentFault) this.#handOver(ids);
         else this.#omit(ids);
         break;
       }
@@ -536,10 +564,12 @@ export class CaptureRuntime {
     }
     const ordinal = this.#dispatch.ordinal(effect.id);
     if (!ordinal || !effect.session || !graph.canPublish(effect)) return;
-    const {id, owner, session, revision, rate, pcm, persona, accountId} = effect;
+    const {id, owner, session, revision, rate, pcm, persona, accountId, segmentCount} = effect;
+    if (segmentCount > 0) this.#dispatch.cancelProvisional(id);
     const onset = this.#dispatch.captureOnset(id);
     const captureMode = this.#dispatch.captureMode(id);
-    const candidate = {id, owner, session, ordinal, revision, rate, pcm, persona, accountId, createdAt: Date.now(),
+    const candidate = {id, owner, session, ordinal, revision, rate, pcm, persona, accountId, createdAt: effect.createdAt ?? Date.now(),
+      ...(segmentCount > 0 ? {segmentCount} : {}),
       ...(onset ? {onset} : {}), ...(captureMode ? {captureMode} : {})};
     const intent = this.#store.storageState === "never-opened"
       ? {...candidate, digest: await pcmDigest(pcm), memoryOnly: true}

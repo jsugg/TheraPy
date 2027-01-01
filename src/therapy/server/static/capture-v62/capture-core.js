@@ -12,6 +12,8 @@ import {PcmResampler, floatToPcm16} from "../capture-v61/mic-capture-pcm.js";
 const RELAY_RATE = 16000;
 const RELAY_BLOCK = 160;
 const RELAY_AHEAD_MS = 40;
+const RELAY_INFLIGHT_SAMPLES = RELAY_BLOCK * 3;
+const RELAY_RENDER_FRESH_MS = 25;
 const MARKER_MODULUS = 2 ** 24;
 const SECOND_US = 1_000_000;
 const RAW_CLOCK_ALLOWANCE_US = 20_000;
@@ -99,6 +101,8 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
   const METER_STALE_MS = 150;
   const CHECKPOINT_INTERVAL_MS = 2000;
   const FIRST_CHECKPOINT_DELAY_MS = 100;
+  const FLOOR_HEARTBEAT_S = 2.0;
+  const DEFAULT_MANUAL_SEGMENT_S = 540; // 9 min (< 600 s per-segment upload cap)
   // Hands-free onset runs on a 180 Hz high-passed copy, never on the recorded PCM. A turn opens
   // only after sustained voiced windows, louder and longer while a reply plays from the speaker.
   const SPEECH_HPF_HZ = 180;
@@ -190,13 +194,55 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
     return ranges;
   }
 
+  const segmentResamplers = new Map();
+
+  function resampleContinuous(id, inputPcm, nativeRate, {preview = false} = {}) {
+    if (nativeRate === CAPTURE_RATE) return inputPcm;
+    let resampler = segmentResamplers.get(id);
+    if (!resampler) {
+      resampler = new PcmResampler(nativeRate, CAPTURE_RATE);
+      segmentResamplers.set(id, resampler);
+    }
+    if (preview) {
+      // Non-destructive tail preview: preserves converter state across revised proposals
+      // or drafts without dropping withheld FIR samples until terminal settlement.
+      const slices = [];
+      for (let offset = 0; offset < inputPcm.length; offset += PCM_TRANSFER_SAMPLES) {
+        slices.push(inputPcm.subarray(offset, offset + PCM_TRANSFER_SAMPLES));
+      }
+      return resampler.previewTail(slices);
+    }
+    const chunks = [];
+    let total = 0;
+    for (let offset = 0; offset < inputPcm.length; offset += PCM_TRANSFER_SAMPLES) {
+      const piece = resampler.push(inputPcm.subarray(offset, offset + PCM_TRANSFER_SAMPLES));
+      if (piece.length) {
+        chunks.push(piece);
+        total += piece.length;
+      }
+    }
+    const out = new Int16Array(total);
+    let written = 0;
+    for (const piece of chunks) {
+      out.set(piece, written);
+      written += piece.length;
+    }
+    return out;
+  }
+
   function postEffect(effect) {
     const arrays = [];
-    if (effect.pcm && (effect.type === "publication" || effect.type === "draft" && !effect.missingPcm?.length)) {
+    if (effect.pcm && (effect.type === "publication" || effect.type === "segment-ready"
+      || effect.type === "draft" && !effect.missingPcm?.length)) {
       const nativeRate = effect.rate;
-      const pcm = normalizePcm(effect.pcm, nativeRate);
+      const pcm = effect.type === "segment-ready"
+        ? resampleContinuous(effect.id, effect.pcm, nativeRate, {preview: false})
+        : (effect.type === "publication" || effect.type === "draft") && effect.segmentCount > 0 && segmentResamplers.has(effect.id)
+          ? resampleContinuous(effect.id, effect.pcm, nativeRate, {preview: true})
+          : normalizePcm(effect.pcm, nativeRate);
       const replyMarks = effect.type === "publication"
-        ? replyRangesFor(effect.source, effect.first, effect.end, nativeRate, effect.first, 0, pcm.length)
+        ? replyRangesFor(effect.source, effect.first, effect.end, nativeRate,
+            effect.first - (effect.coldPrefixSamples ?? 0), 0, pcm.length)
         : undefined;
       effect = {...effect, nativeRate, rate: CAPTURE_RATE, pcm, ...(replyMarks?.length ? {replyMarks} : {})};
     }
@@ -244,6 +290,31 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
     deadlines.delete(id);
   }
 
+  let manualSegmentSeconds = DEFAULT_MANUAL_SEGMENT_S;
+  let segmentUploadEnabled = false;
+  const floorBeatSent = new Map();
+
+  function observeCaptureProgress(source) {
+    const progress = ledger.activeFloorProgress(source);
+    if (!progress) return;
+    const {id, rate, sampleOffset, latched} = progress;
+    const interval = Math.max(1, Math.round(FLOOR_HEARTBEAT_S * rate));
+    const prev = floorBeatSent.get(id);
+    if (prev === undefined ? sampleOffset > 0 : sampleOffset - prev >= interval) {
+      floorBeatSent.set(id, sampleOffset);
+      postEffect({type: "floor-heartbeat", id, sampleOffset, latched});
+    }
+    if (segmentUploadEnabled && latched && Number.isFinite(manualSegmentSeconds) && manualSegmentSeconds > 0) {
+      const segmentSamples = Math.max(1, Math.round(manualSegmentSeconds * rate));
+      const segment = ledger.rolloverLatched(source, segmentSamples);
+      if (segment) {
+        // Multi-segment recordings finalize via /voice-segments/, not single-turn WS v2.
+        streams.delete(id);
+        postEffect(segment);
+      }
+    }
+  }
+
   function advance(event) {
     if (STAGED_SETTLEMENTS.has(event.type) || event.type === "flush" && event.reason === "suspend") {
       const sources = event.id !== undefined ? [ledger.sourceForTurn(event.id)]
@@ -286,7 +357,8 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
         replySpans.delete(effect.source);
         clearRelayPendingForSource(effect.source);
       }
-      if (["sealed", "draft", "discarded", "overlap", "not-recorded"].includes(effect.type)) {
+      const terminalEffect = ["sealed", "draft", "discarded", "overlap", "not-recorded"].includes(effect.type);
+      if (terminalEffect) {
         for (const id of effect.ids ?? [effect.id]) {
           clearDeadline(id);
           clearTimeout(proposalDeadlines.get(id));
@@ -298,9 +370,17 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
           armedIds.delete(id);
           handsFreeIds.delete(id);
           tapIds.delete(id);
+          floorBeatSent.delete(id);
         }
       }
       postEffect(effect);
+      // Release continuous resampler state only AFTER postEffect has consumed it (e.g., for drafts).
+      if (terminalEffect) {
+        for (const id of effect.ids ?? [effect.id]) segmentResamplers.delete(id);
+      }
+    }
+    if (event.type === "read" && !effects.some(effect => effect.type === "fault")) {
+      observeCaptureProgress(event.source);
     }
     const pending = new Map(ledger.pendingErasures().map(e => [e.key, e]));
     for (const [key, timer] of erasureDeadlines) if (!pending.has(key)) {
@@ -827,8 +907,8 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
         for (const block of frameBlocks) {
           if (relay && block.sourceGap) {
             const first = block.relayFirst - block.sourceGap;
-            const pcm = cachedNativeHole(relay, first, block.relayFirst);
-            if (pcm) recoveredPcm.push({at:offset, first, pcm});
+            const hole = cachedNativeHole(relay, first, block.relayFirst);
+            if (hole) recoveredPcm.push({at:offset, first:hole.first, pcm:hole.pcm});
           }
           offset += block.length;
         }
@@ -844,7 +924,11 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
           relay.lastProgressMs = performance.now();
           relay.delivered += channel.length;
           const last = frameBlocks.at(-1);
-          if (last.relayFirst !== undefined) relay.renderedThrough = last.relayFirst + last.length;
+          if (last.relayFirst !== undefined) {
+            relay.renderedThrough = last.relayFirst + last.length;
+            relay.renderedAt = performance.now();
+            relay.wakeWriter?.();
+          }
           trimNativeTail(relay);
           finishRelayDrain(relay);
         }
@@ -854,12 +938,16 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
     const markedReader = adapter ? {adapter, reader, detached:false} : null;
     if (markedReader) nativeFrames.set(source, markedReader);
     if (relay) relay.adapter = adapter;
+    let checkCutoff = false;
     let previousDurationUs = 0;
     let stableDurationUs = 0;
     try {
       while (readers.get(source) === reader) {
         const {done, value: frame} = await reader.read();
-        if (done) break;
+        if (done) {
+          checkCutoff = relay && adapter?.pendingSamples && !relay.stopped && !relay.fault;
+          break;
+        }
         try {
           if (readers.get(source) !== reader) break;
           const rate = frame.sampleRate;
@@ -904,7 +992,23 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       postEffect({type: "fault", source, reason: "readable_error"});
     } finally {
       fenceRelayRead(relay);
-      try { adapter?.finish({allowUnmatchedSuffix:relay?.hardCutoff || markedReader?.detached}); } catch {
+      try {
+        // Drain the final partial quantum before checking for missing marker metadata.
+        adapter?.finish({allowUnmatchedSuffix:checkCutoff || relay?.hardCutoff || markedReader?.detached});
+        if (checkCutoff && adapter.pendingSamples) {
+          // Track EOF can overtake source-cutoff. The page's reply on the input channel
+          // follows any cutoff posted before the page stopped the tracks.
+          relay.finishClockWait?.("source-end");
+          relay.stop();
+          await new Promise(resolve => {
+            const timer = setTimeout(resolve, STOP_IDLE_MS);
+            relay.finishEof = () => { clearTimeout(timer); resolve(); };
+            post({type:"native-eof", source});
+          });
+          relay.finishEof = null;
+          adapter.finish({allowUnmatchedSuffix:relay.hardCutoff || markedReader.detached});
+        }
+      } catch {
         advance({type:"fault",source,reason:"native_frame_marker"});
         postEffect({type:"fault",source,reason:"native_frame_marker"});
       }
@@ -980,20 +1084,22 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
 
   function cachedNativeHole(relay, first, end) {
     const chunks = relay.tail?.chunks ?? [];
-    let cursor = first;
+    const start = chunks.length && chunks[0].first > first && chunks[0].first < end
+      && chunks[0].first <= (relay.tail?.idleFloor ?? 0) ? chunks[0].first : first;
+    let cursor = start;
     for (const chunk of chunks) {
       if (chunk.first + chunk.pcm.length <= cursor) continue;
       if (chunk.first > cursor) return null;
       cursor = Math.min(end, chunk.first + chunk.pcm.length);
       if (cursor === end) break;
     }
-    if (cursor !== end) return null;
-    const pcm = new Int16Array(end-first);
+    if (cursor !== end || !(end > start)) return null;
+    const pcm = new Int16Array(end - start);
     for (const chunk of chunks) {
-      const low = Math.max(first, chunk.first), high = Math.min(end, chunk.first+chunk.pcm.length);
-      if (low < high) pcm.set(chunk.pcm.subarray(low-chunk.first,high-chunk.first),low-first);
+      const low = Math.max(start, chunk.first), high = Math.min(end, chunk.first + chunk.pcm.length);
+      if (low < high) pcm.set(chunk.pcm.subarray(low - chunk.first, high - chunk.first), low - start);
     }
-    return pcm;
+    return {first: start, pcm};
   }
 
   function trimNativeTail(relay) {
@@ -1022,6 +1128,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       if (relay.stopped) return;
       relay.preflightStaged?.();
       relay.stopped = true;
+      relay.wakeWriter?.();
       trimNativeTail(relay);
       relay.finishClockWait?.("retired");
       counterPort?.postMessage("close");
@@ -1155,6 +1262,18 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       relay.clockReply = () => finishClockWait(ledger.nativeRelayClockStatus(source) === "proved" ? "accepted" : "rejected");
     }
 
+    function waitWriteSlot(ms) {
+      return new Promise(resolve => {
+        const done = () => {
+          if (relay.wakeWriter === done) relay.wakeWriter = null;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(done, Math.max(1, ms));
+        relay.wakeWriter = done;
+      });
+    }
+
     async function write(pcm, boundary = false) {
       const first = tail.produced;
       tail.produced += pcm.length;
@@ -1167,10 +1286,22 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       while (!relay.stopped && (joined.length - offset >= RELAY_BLOCK || boundary && offset < joined.length)) {
         const length = Math.min(RELAY_BLOCK, joined.length - offset);
         const blockMs = length * 1000 / RELAY_RATE;
-        while (!relay.stopped && Math.max(due, performance.now()) + blockMs - performance.now() > RELAY_AHEAD_MS) {
-          await new Promise(resolve => setTimeout(resolve, Math.max(1, due + blockMs - RELAY_AHEAD_MS - performance.now())));
+        while (!relay.stopped) {
+          const now = performance.now();
+          const aheadWait = Math.max(due, now) + blockMs - now - RELAY_AHEAD_MS;
+          const inflight = relay.written - relay.renderedThrough;
+          const renderFresh = relay.renderedAt !== undefined && now - relay.renderedAt < RELAY_RENDER_FRESH_MS;
+          const backpressured = !relay.rawEof && relay.renderedThrough > 0 && inflight >= RELAY_INFLIGHT_SAMPLES && renderFresh;
+          if (aheadWait <= 0 && !backpressured) break;
+          const waitMs = backpressured
+            ? Math.max(aheadWait, Math.min(blockMs, RELAY_RENDER_FRESH_MS - (now - relay.renderedAt)))
+            : aheadWait;
+          await waitWriteSlot(waitMs);
         }
         if (relay.stopped) break;
+        if (!relay.rawEof && relay.renderedThrough > 0 && relay.written - relay.renderedThrough >= RELAY_INFLIGHT_SAMPLES) {
+          due = Math.max(due, performance.now() + RELAY_AHEAD_MS - blockMs);
+        }
         const data = new Float32Array(2 * length);
         data.set(joined.subarray(offset, offset + length));
         for (let i = 0; i < length; i++) data[length + i] = ((relay.written + i) % MARKER_MODULUS + 1) / MARKER_MODULUS;
@@ -1570,8 +1701,21 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
         checkpointsEnabled = true;
         return;
       }
+      if (event.type === "flush-checkpoints") {
+        if (checkpointsEnabled) {
+          for (const id of armedIds) {
+            clearTimeout(checkpoints.get(id));
+            checkpoints.delete(id);
+            advance({type: "checkpoint", id, atUs: nowUs()});
+          }
+        }
+        return;
+      }
       if (event.type === "meter-policy") {
         const wasHandsFree = handsFree;
+        if (Number.isFinite(event.segmentSeconds) && event.segmentSeconds > 0) {
+          manualSegmentSeconds = event.segmentSeconds;
+        }
         if (Number.isFinite(event.endpointMs)) endpointUs = event.endpointMs * 1000;
         if (Number.isFinite(event.endpointCapMs)) endpointCapUs = event.endpointCapMs * 1000;
         if (Object.hasOwn(event, "earlyCommitThreshold")) {
@@ -1600,6 +1744,10 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
         }
         if (handsFree && !wasHandsFree) vadFailed = false;
         if (handsFree) startVad();
+        return;
+      }
+      if (event.type === "segment-policy") {
+        segmentUploadEnabled = event.enabled === true;
         return;
       }
       if (event.type === "turn-check-result") {
@@ -1677,11 +1825,16 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
         if (relay) armRelayDrain(relay, event.atUs);
         return;
       }
+      if (event.type === "native-eof-ack") {
+        relays.get(event.source)?.finishEof?.();
+        return;
+      }
       if (event.type === "source-cutoff" && event.hardRelayCutoff) {
         const relay = relays.get(event.source);
         if (relay) {
           relay.finishClockWait?.("hide");
           relay.hardCutoff = true;
+          relay.finishEof?.();
           relay.stop();
         }
       }
@@ -1691,6 +1844,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
         if (markedReader) markedReader.detached = true;
         const relay = relays.get(event.source);
         relays.delete(event.source);
+        relay?.finishEof?.();
         relay?.stop();
         if (readers.get(event.source) instanceof MessagePort) {
           endRender(event.source);
@@ -1721,7 +1875,8 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
         clearRelayPendingForSource(event.source);
         relays.get(event.source)?.finishClockWait?.("rejected");
       }
-      const cancelledHandsFreeSource = event.type === "cancel" && handsFreeIds.has(event.id)
+      const endedHandsFreeSource = (event.type === "cancel" || (event.type === "release" && !Number.isSafeInteger(event.releaseSample) && !Number.isFinite(event.nativeUs)))
+        && handsFreeIds.has(event.id)
         ? ledger.sourceForTurn(event.id) : null;
       if (event.type === "promote" && event.mode === "hands-free") handsFreeIds.add(event.id);
       else if (["promote", "release", "cancel", "draft"].includes(event.type)) handsFreeIds.delete(event.id);
@@ -1734,8 +1889,8 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
         streams.delete(event.id);
         relayPendingCheckpoints.delete(event.id);
       }
-      if (cancelledHandsFreeSource !== null && !hasTap(cancelledHandsFreeSource)) {
-        meters.get(cancelledHandsFreeSource)?.reset();
+      if (endedHandsFreeSource !== null && !hasTap(endedHandsFreeSource)) {
+        meters.get(endedHandsFreeSource)?.reset();
       }
       advance(event);
       if (event.type === "checkpoint-ack") {

@@ -1494,7 +1494,7 @@ class ContextAssembler:
             node["id"] for node in candidates
             if node["status"] in {"confirmed", "observation"} and not node["never_initiate"]
             and not node["user_edited"] and node.get("latest_source_session_id")
-            and node["type"] not in {"boundary", "thought_record"}
+            and node["type"] != "boundary"
             and (allowed_sessions is not None or (
                 node["type"] == "pattern" if cue.personal_overview else not cue.matches(node["statement"])
             ))

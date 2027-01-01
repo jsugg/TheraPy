@@ -238,6 +238,8 @@ test('the native graph renders the relayed microphone, not the raw clone',async 
     assert.equal(attached.sourceMarkers,true);
     assert.equal(attached.relayReadable,raw.readable);
     assert.equal(attached.relayWritable,generator.writable);
+    worker.emit({type:'native-eof', source:attached.source});
+    assert.deepEqual(worker.messages.at(-1), {type:'native-eof-ack', source:attached.source});
     assert.ok(worker.transfers[index].includes(raw.readable)&&worker.transfers[index].includes(generator.writable));
     const onset = {mode: 'auto', nativeUs: 200_000, source: attached.source,
       nativeOnsetBounds: {sourceEpoch: attached.sourceEpoch, frameEpoch: attached.frameEpoch,
@@ -347,6 +349,73 @@ test('a relay backlog never puts more than 40 ms ahead of real time into the Web
   await r.close();
 });
 
+test('a relay bounds in-flight samples against rendered progress and paces stale expiry one block at a time', async t => {
+  const c = nativeRelay(t);
+  const r = c.attach(1);
+  const pcm = Float32Array.from({length: 160 * 30}, (_, i) => ((i % 29) - 14) / 32);
+  let rendered = 0;
+  const renderThrough = async target => {
+    const count = target - rendered;
+    if (count <= 0) return;
+    await r.render(pcm.subarray(rendered, target), tags(rendered, count));
+    rendered = target;
+  };
+  await r.push(16000, pcm, 0);
+  assert.equal(r.written.length, 4, 'initial startup respects the 40 ms burst envelope');
+  for (let ms = 10; ms <= 60; ms += 10) {
+    await c.advance(10);
+    await renderThrough(Math.floor(ms / 8) * 128);
+  }
+  assert.equal(r.written.length, 9, 'steady-state render feedback caps in-flight blocks');
+  for (let ms = 61; ms <= 84; ms++) {
+    await c.advance(1);
+    assert.equal(r.written.length, 9, `fresh backpressure holds at ${ms} ms`);
+  }
+  await c.advance(1);
+  assert.equal(r.written.length, 10, 'stale expiry releases exactly one block instead of bursting');
+  await c.advance(1);
+  await renderThrough(Math.floor(70 / 8) * 128);
+  assert.equal(r.written.length, 10, 'delayed receipt re-arms backpressure while still >= 3 blocks in flight');
+  for (let ms = 87; ms <= 95; ms++) {
+    await c.advance(1);
+    assert.equal(r.written.length, 10, `paced single-block cadence holds at ${ms} ms`);
+  }
+  await c.advance(1);
+  await renderThrough(Math.floor(80 / 8) * 128);
+  assert.equal(r.written.length, 11, 'catching up below 3 in-flight blocks wakes the writer immediately');
+  for (let step = 0; step < 30; step++) {
+    await c.advance(10);
+    await renderThrough(Math.min(pcm.length, Math.floor((r.written.length * 160) / 128) * 128));
+  }
+  assert.equal(r.written.length, 30, 'every queued block is delivered');
+  assert.deepEqual(r.written.flatMap(chunk => plane(chunk, 0)), Array.from(pcm));
+  assert.deepEqual(r.written.flatMap(chunk => plane(chunk, 1)), Array.from(tags(0, pcm.length)));
+  await r.close();
+});
+
+test('stopping a backpressured relay cancels its wait slot cleanly', async t => {
+  const c = nativeRelay(t);
+  const r = c.attach(1);
+  const pcm = new Float32Array(160 * 30).fill(0.25);
+  let rendered = 0;
+  await r.push(16000, pcm, 0);
+  for (let ms = 10; ms <= 60; ms += 10) {
+    await c.advance(10);
+    const target = Math.floor(ms / 8) * 128;
+    await r.render(pcm.subarray(rendered, target), tags(rendered, target - rendered));
+    rendered = target;
+  }
+  await c.advance(18);
+  assert.equal(r.written.length, 9);
+  assert.equal(r.aborted, 0);
+  c.send({type: 'detach', source: r.source});
+  await settle();
+  await settle();
+  assert.equal(r.aborted, 1, 'detach wakes the backpressure wait and aborts the relay writer immediately');
+  await c.advance(200);
+  assert.equal(r.written.length, 9, 'no block is written after detach cancels the backpressure wait');
+});
+
 test('a relay block the generator refuses is closed, not leaked',async t=>{
   const r=relay(t,{write() { throw new Error('generator stopped'); }});
   await r.send(16000,new Float32Array(160).fill(.25));
@@ -380,8 +449,9 @@ function nativeRelay(t, {rejectWrite, gateWrite, counters = false, workerOffsetU
   };
   t.after(() => { globalThis.AudioData = savedAudioData; });
   const timeOriginUs = performance.timeOrigin * 1000 - workerOffsetUs;
-  const effects = [], payload = [];
+  const effects = [], payload = [], eofRequests = [];
   const core = createCaptureCore({host:workerOffsetUs ? 'worker' : 'test', post(message) {
+    if (message.type === 'native-eof') eofRequests.push(message.source);
     if (message.type === 'effect' || message.type === 'effect-start') effects.push(message.effect);
     if (message.type === 'pcm') {
       payload.push(...message.pcm);
@@ -400,6 +470,7 @@ function nativeRelay(t, {rejectWrite, gateWrite, counters = false, workerOffsetU
     const frameEpoch = 'f', sourceEpoch = 'source-' + source;
     let raw, input, rendered = 0, discardedFrames = 0, rawFrames = 0, queuedFrames = 0;
     const written = [];
+    let aborted = 0;
     const counter = counters ? new MessageChannel() : null;
     if (counter) {
       counter.port1.onmessage = ({data}) => {
@@ -423,6 +494,9 @@ function nativeRelay(t, {rejectWrite, gateWrite, counters = false, workerOffsetU
           if (rejectWrite?.(written.length)) throw new Error('generator write rejected');
           written.push(frame);
           return gateWrite?.(written.length, frame);
+        },
+        abort() {
+          aborted++;
         },
       })});
     t.after(() => send({type:'detach', source}));
@@ -454,12 +528,12 @@ function nativeRelay(t, {rejectWrite, gateWrite, counters = false, workerOffsetU
         await render(plane(chunk, 0), plane(chunk, 1));
       }
     };
-    return {source, frameEpoch, sourceEpoch, written, push, render, play,
+    return {source, frameEpoch, sourceEpoch, written, get aborted() { return aborted; }, push, render, play,
       discard(count, queued) { discardedFrames = count; queuedFrames = queued; },
       eof:async (discards = discardedFrames) => { discardedFrames = discards; raw.close(); await settle(); await settle(); },
       close:async () => { input.close(); await settle(); await settle(); }};
   };
-  return {send, attach, advance, effects, payload, timeOriginUs};
+  return {send, attach, advance, effects, payload, eofRequests, timeOriginUs};
 }
 
 test('native_first_pcm_is_reported_once_per_source_epoch_after_padding', async t => {
@@ -1682,6 +1756,61 @@ for (const basis of ['TimeTicks', 'page-relative', 'worker-relative', 'unknown',
       assert.deepEqual(c.payload, offlinePcm(raw, 16000).slice(0, tailEnd(1600)));
       await relay.close();
     }
+  });
+}
+
+for (const order of ['cutoff first', 'EOF first', 'A sealed before EOF', 'unexpected EOF', 'unresponsive page']) {
+  test(`two released native turns at page cutoff: ${order}`, async t => {
+    const c = nativeRelay(t);
+    const relay = c.attach(1);
+    const mapping = (id, frame) => ({...mark(id, frame), sourceEpoch:relay.sourceEpoch});
+    const press = (id, packet) => {
+      const atUs = c.timeOriginUs + packet * 10000;
+      c.send({type:'arm', id, mode:'hold', owner:'o', session:'s', pressUs:atUs, deliveredUs:atUs,
+        frameMapping:mapping('arm'+id, packet * 160)});
+      c.send({type:'promote', id});
+      c.send({type:'policy', id, granted:true});
+    };
+    const release = (id, packet) => c.send({type:'release', id, atUs:c.timeOriginUs + packet * 10000,
+      frameMapping:mapping('release'+id, packet * 160)});
+    const publish = id => {
+      const proposal = c.effects.findLast(e => e.type === 'publication' && e.id === id);
+      assert.ok(proposal);
+      c.send({type:'published', id, revision:proposal.revision});
+    };
+    const pcm = rawSignal(80 * 160);
+    press('A', 0);
+    for (let i = 0; i < 80; i++) {
+      if (i === 20) release('A', i);
+      if (i === 40) press('B', i);
+      if (i === 60) release('B', i);
+      await feedPacket(c, relay, 16000, pcm.subarray(i * 160, (i + 1) * 160), i * 10000);
+    }
+    c.send({type:'input-barrier', atUs:c.timeOriginUs + 900000});
+    if (order === 'A sealed before EOF') publish('A');
+    await relay.render(zeros(128), zeros(128), false);
+    const cutoff = () => c.send({type:'source-cutoff', source:1, hardRelayCutoff:true,
+      frameMapping:mapping('cutoff', pcm.length)});
+    if (order === 'cutoff first') cutoff();
+    await relay.close();
+    assert.deepEqual(c.eofRequests, order === 'cutoff first' ? [] : [relay.source]);
+    if (order === 'unexpected EOF' || order === 'unresponsive page') {
+      if (order === 'unexpected EOF') c.send({type:'native-eof-ack', source:1});
+      else await c.advance(2000);
+      await settle();
+      assert.equal(c.effects.find(e => e.type === 'fault')?.reason, 'native_frame_marker');
+      assert.deepEqual(c.effects.filter(e => e.type === 'draft').map(e => e.id), ['A','B']);
+      assert.ok(!c.effects.some(e => e.type === 'sealed'));
+      return;
+    }
+    if (order !== 'cutoff first') cutoff();
+    await settle();
+    if (order !== 'A sealed before EOF') publish('A');
+    publish('B');
+    assert.deepEqual(c.effects.filter(e => e.type === 'sealed').map(e => e.id), ['A','B']);
+    assert.ok(!c.effects.some(e => e.type === 'draft' || e.type === 'fault'));
+    const expected = [...int16(pcm.slice(0, 4992)), ...int16(pcm.slice(6400, 11392))];
+    assert.deepEqual(c.payload, expected);
   });
 }
 
@@ -3651,6 +3780,7 @@ function nativeRelay(t, {rejectWrite, gateWrite, counters = false, workerOffsetU
     const frameEpoch = 'f', sourceEpoch = 'source-' + source;
     let raw, input, rendered = 0, discardedFrames = 0, rawFrames = 0, queuedFrames = 0;
     const written = [];
+    let aborted = 0;
     const counter = counters ? new MessageChannel() : null;
     if (counter) {
       counter.port1.onmessage = ({data}) => {
@@ -3674,6 +3804,9 @@ function nativeRelay(t, {rejectWrite, gateWrite, counters = false, workerOffsetU
           if (rejectWrite?.(written.length)) throw new Error('generator write rejected');
           written.push(frame);
           return gateWrite?.(written.length, frame);
+        },
+        abort() {
+          aborted++;
         },
       })});
     t.after(() => send({type:'detach', source}));
@@ -3705,7 +3838,7 @@ function nativeRelay(t, {rejectWrite, gateWrite, counters = false, workerOffsetU
         await render(plane(chunk, 0), plane(chunk, 1));
       }
     };
-    return {source, frameEpoch, sourceEpoch, written, push, render, play,
+    return {source, frameEpoch, sourceEpoch, written, get aborted() { return aborted; }, push, render, play,
       discard(count, queued) { discardedFrames = count; queuedFrames = queued; },
       eof:async (discards = discardedFrames) => { discardedFrames = discards; raw.close(); await settle(); await settle(); },
       close:async () => { input.close(); await settle(); await settle(); }};
@@ -5048,6 +5181,7 @@ function final7Relay(t, {rejectWrite, gateWrite, counters = false, workerOffsetU
     const frameEpoch = 'f', sourceEpoch = 'source-' + source;
     let raw, input, rendered = 0, discardedFrames = 0, rawFrames = 0, queuedFrames = 0;
     const written = [];
+    let aborted = 0;
     const counter = counters ? new MessageChannel() : null;
     if (counter) {
       counter.port1.onmessage = ({data}) => {
@@ -5071,6 +5205,9 @@ function final7Relay(t, {rejectWrite, gateWrite, counters = false, workerOffsetU
           if (rejectWrite?.(written.length)) throw new Error('generator write rejected');
           written.push(frame);
           return gateWrite?.(written.length, frame);
+        },
+        abort() {
+          aborted++;
         },
       })});
     t.after(() => send({type:'detach', source}));
@@ -5102,7 +5239,7 @@ function final7Relay(t, {rejectWrite, gateWrite, counters = false, workerOffsetU
         await render(plane(chunk, 0), plane(chunk, 1));
       }
     };
-    return {source, frameEpoch, sourceEpoch, written, push, render, play,
+    return {source, frameEpoch, sourceEpoch, written, get aborted() { return aborted; }, push, render, play,
       discard(count, queued) { discardedFrames = count; queuedFrames = queued; },
       eof:async (discards = discardedFrames) => { discardedFrames = discards; raw.close(); await settle(); await settle(); },
       close:async () => { input.close(); await settle(); await settle(); }};
@@ -5330,4 +5467,59 @@ test('F7-4 cancelling a successor preserves the pending predecessors uncounted s
   assert.equal(c.effects.find(e=>e.type==='draft')?.id,'A');
   assert.equal(c.effects.some(e=>e.type==='publication'),false);
   assert.deepEqual(c.payload,int16(pcm.subarray(0,1280)),'a cancelled successor cannot prune audio still owned by its predecessor');
+});
+
+test('hands-free page-clock close preserves recovered PCM at the successor boundary without duplication',async t=>{
+  const c=nativeRelay(t),relay=c.attach(1),pcm=rawSignal(24*160);
+  const mapping=(name,frame)=>({...mark(name,frame),sourceEpoch:relay.sourceEpoch});
+  const onset=6*160;
+  for(let i=0;i<24;i++){
+    await relay.push(16000,pcm.subarray(i*160,(i+1)*160),i*10000);await c.advance(10);
+    if(i!==14){
+      const chunk=relay.written[i];
+      await relay.render(Float32Array.from(plane(chunk,0)),Float32Array.from(plane(chunk,1)));
+    }
+    if(i===10){
+      c.send({type:'arm',id:'H',mode:'auto',owner:'o',session:'s',source:1,nativeUs:onset*62.5,
+        deliveredUs:c.timeOriginUs+110000,pressSample:onset});
+      c.send({type:'promote',id:'H',mode:'hands-free'});c.send({type:'policy',id:'H',granted:true});
+    }
+    if(i===14){
+      // Close hands-free by page clock right as packet 14 is dropped, then immediately press manual hold B.
+      c.send({type:'release',id:'H',atUs:c.timeOriginUs+150000,frameMapping:mapping('releaseH',14*160)});
+      c.send({type:'arm',id:'B',mode:'hold',owner:'o',session:'s',pressUs:c.timeOriginUs+150000,
+        deliveredUs:c.timeOriginUs+150000,frameMapping:mapping('armB',14*160)});
+      c.send({type:'promote',id:'B',mode:'hold'});c.send({type:'policy',id:'B',granted:true});
+    }
+  }
+  c.send({type:'release',id:'B',atUs:c.timeOriginUs+240000,frameMapping:mapping('releaseB',23*160)});
+  c.send({type:'input-barrier',atUs:c.timeOriginUs+1000000});
+  await relay.eof();await relay.close();
+  const h=c.effects.find(e=>e.id==='H'&&['draft','publication'].includes(e.type));
+  const b=c.effects.find(e=>e.id==='B'&&['draft','publication'].includes(e.type));
+  assert.ok(h,'hands-free turn produced no outcome');
+  assert.ok(b,'successor manual hold produced no outcome');
+  assert.equal(h.type,'draft');
+  assert.deepEqual(c.payload,int16(pcm),'recovered packet at the timed hands-free successor boundary must not be lost or duplicated');
+});
+
+test('hands-free page-clock close preserves unrendered raw tail during a render stall',async t=>{
+  const c=nativeRelay(t),relay=c.attach(1),pcm=rawSignal(15*160);
+  const mapping=(name,frame)=>({...mark(name,frame),sourceEpoch:relay.sourceEpoch});
+  const onset=6*160;
+  for(let i=0;i<15;i++){
+    await relay.push(16000,pcm.subarray(i*160,(i+1)*160),i*10000);await c.advance(10);
+    if(i<12)await relay.play();
+    if(i===10){
+      c.send({type:'arm',id:'H',mode:'auto',owner:'o',session:'s',source:1,nativeUs:onset*62.5,
+        deliveredUs:c.timeOriginUs+110000,pressSample:onset});
+      c.send({type:'promote',id:'H',mode:'hands-free'});c.send({type:'policy',id:'H',granted:true});
+    }
+  }
+  c.send({type:'release',id:'H',atUs:c.timeOriginUs+150000,frameMapping:mapping('releaseH',15*160)});
+  c.send({type:'source-cutoff',source:1,hardRelayCutoff:true,frameMapping:mapping('cutoff',15*160)});
+  await relay.close();
+  const h=c.effects.find(e=>e.id==='H'&&e.type==='draft');
+  assert.ok(h,'stalled hands-free page-clock close produced no draft');
+  assert.deepEqual(c.payload,int16(pcm),'unrendered raw tail before timed hands-free close must not be dropped');
 });

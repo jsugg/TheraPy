@@ -442,3 +442,130 @@ def test_an_abandoned_hold_whose_checkpoint_is_all_zero_keeps_nothing(
         outcome: effects.filter(e => e.id === 'Z' && e.type === 'not-recorded').map(e => e.reason)};
     """,
     ) == {"kept": [], "outcome": ["missing_worker_result"]}
+
+
+@pytest.mark.parametrize("checkpoint", ["released", "held", "absent"])
+def test_a_released_turn_waiting_behind_an_unacknowledged_turn_survives_reload(
+    static_page: Page, checkpoint: str
+) -> None:
+    assert static_page.evaluate("""async checkpoint => {
+      const {RecoveryStore} = await import('/capture-v62/recovery-store.js');
+      const store = new RecoveryStore();
+      await store.ready;
+      const route = {owner:'owner', session:'S', rate:16000};
+      const first = await store.stagePublication({...route, id:'A', ordinal:1,
+        revision:1, pcm:Int16Array.of(-1,-2)});
+      if (!await store.markPublicationAttempted('A', first.revision, first.digest)) return false;
+      if (checkpoint !== 'absent' && !await store.checkpoint({...route, type:'checkpoint', id:'B',
+        epoch:'mic', revision:1, pressUs:20, releaseUs:checkpoint === 'held' ? null : 300, granted:true,
+        raw:{first:4, end:6, pcm:Int16Array.of(-5,-6)}})) return false;
+      const saved = await store.stagePublication({...route, id:'B', ordinal:2,
+        revision:2, pcm:Int16Array.of(-5,-6,-7,-8)});
+      return saved?.attempted === false;
+    }""", checkpoint) is True
+
+    recover = """async settle => {
+      const {RecoveryStore} = await import('/capture-v62/recovery-store.js');
+      const {CaptureRuntime} = await import('/capture-v62/capture-runtime.js');
+      const {VoiceOutbox} = await import('/capture-v62/voice-outbox.js');
+      const route = () => ({owner:'owner', session:'S'});
+      const store = new RecoveryStore();
+      const wire = [], restored = [], posts = [];
+      const client = new CaptureRuntime({store, legacy:[], route, onEffect:e=>{
+        if (e.type === 'publication-restored') restored.push(e.id);
+      }});
+      const outbox = new VoiceOutbox({store, route, settled:m=>posts.push(m.outcome),
+        post:async m=>{posts.push(m.id);return 'retry';}});
+      await client.ready;
+      client.setPeer({lease:'two', ...route(), channel:{readyState:'open', bufferedAmount:0,
+        send:text=>wire.push(JSON.parse(text))}});
+      const ends = () => wire.filter(m=>m.phase==='end').map(m=>m.turn_id);
+      const before = ends();
+      if (settle) client.intake('S','A');
+      const after = ends();
+      const pcm = wire.filter(m=>m.turn_id==='B' && m.phase==='chunk')
+        .flatMap(m=>Array.from(new Int16Array(Uint8Array.from(atob(m.pcm),c=>c.charCodeAt(0)).buffer)));
+      await store.flush();
+      const pending = (await store.publications()).filter(r=>r.id==='B').map(r=>r.id);
+      const cards = store.items().map(item=>item.record.id);
+      outbox.close();client.close();store.close();
+      return {before,after,pcm,restored,pending,cards,posts};
+    }"""
+    assert static_page.evaluate(recover, False) == {
+        "before": ["A"], "after": ["A"], "pcm": [], "restored": ["A"], "pending": ["B"], "cards": [], "posts": [],
+    }
+    static_page.reload()
+    assert static_page.evaluate(recover, True) == {
+        "before": ["A"], "after": ["A", "B"], "pcm": [-5, -6, -7, -8],
+        "restored": ["A", "B"], "pending": ["B"], "cards": [], "posts": [],
+    }
+
+
+def test_a_released_recording_past_the_replay_window_stays_available_after_another_reload(static_page: Page) -> None:
+    assert run_capture_runtime(
+        static_page,
+        """
+      await store.checkpoint({type:'checkpoint', id:'B', epoch:'mic', owner:'owner', session:'S',
+        rate:16000, revision:1, pressUs:20, releaseUs:300, granted:true,
+        raw:{first:4, end:6, pcm:Int16Array.of(-5,-6)}});
+      await store.stagePublication({id:'B', owner:'owner', session:'S', ordinal:2,
+        createdAt:Date.now()-25*3600000, revision:2, rate:16000, pcm:Int16Array.of(-5,-6,-7,-8)});
+      store.close();
+      const reload = async () => {
+        const next = new RecoveryStore(STORE_OPTIONS);
+        const kept = [];
+        const client = new CaptureRuntime({store:next, legacy:[], route:()=>({owner:'owner',session:'S'}),
+          onEffect:e=>{if (e.type === 'publication-manual') kept.push(e.id);}});
+        await client.ready;
+        client.setPeer({lease:'two', owner:'owner', session:'S', channel});
+        const [saved] = await next.publications();
+        client.close();next.close();
+        return [kept,saved.manualOnly,Array.from(saved.pcm)];
+      };
+      return [await reload(),await reload(),sent];
+    """,
+    ) == [[["B"], True, [-5, -6, -7, -8]], [["B"], True, [-5, -6, -7, -8]], []]
+
+
+@pytest.mark.parametrize("settle", ["ack", "expire", "pass"])
+def test_released_draft_waits_for_the_prior_live_upload(static_page: Page, settle: str) -> None:
+    result = run_capture_runtime(
+        static_page,
+        f"const settle = '{settle}';" + """
+      const {VoiceOutbox} = await import('/capture-v62/voice-outbox.js');
+      const posted = [];
+      let checked = false;
+      const outbox = new VoiceOutbox({store,route:()=>({owner:'owner',session:'S'}),
+        blocked: id => {
+          const blocked = runtime.blocksRecovery(id);
+          checked = blocked;
+          wake();
+          return blocked;
+        },
+        post: async intent => {
+          posted.push([intent.id, intent.pcm.length, intent.pcm[0], intent.pcm.at(-1)]);
+          wake();
+          return 'accepted';
+        }});
+      try {
+        arm('A',800);read(0,18000);release('A',1000);frame(1100);
+        await wait(()=>sent.some(m=>m.turn_id==='A'&&m.phase==='end'));
+        // The gap sends B through recovery while A still awaits its receipt.
+        arm('B',1250);read(18000,21300);read(22300,26000);release('B',1450);frame(1510);
+        await wait(()=>effects.some(e=>e.type==='draft'&&e.id==='B'));
+        await store.flush();
+        await wait(()=>checked || posted.length);
+        const [first] = await store.publications();
+        const captureTimeKept = first.createdAt === Math.floor((origin + 800000) / 1000);
+        const early = [...posted];
+        if (settle === 'ack') runtime.ack({type:'audio_turn_ack',status:'accepted',turn_id:'A',
+          acceptance:'durable_audio',session_id:'S'}, 'one');
+        if (settle === 'expire') runtime.expire('A');
+        if (settle === 'pass') runtime.letOthersPass('A');
+        outbox.pump();
+        await wait(()=>posted.length);
+        return {early,posted,captureTimeKept};
+      } finally {outbox.close();}
+    """,
+    )
+    assert result == {"early": [], "posted": [["B", 2840, -19681, -23520]], "captureTimeKept": True}

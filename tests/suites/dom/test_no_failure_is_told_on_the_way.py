@@ -298,6 +298,11 @@ _FAULT_TEXTS: dict[str, dict[str, tuple[str, str]]] = {
         "openMoreSheet": (_OWN, "notificationsBlockedDesc requestFailed"),
         # A never-remember rule and a muted topic are each removed with the same warning and undo.
         "renderBoundaries": (_OWN, "removeBoundaryDesc removeBoundaryDesc reportFailure reportFailure"),
+        "uploadVoiceSegment": (_PERSON, "showAudioTurnStorageFullNotice"),
+        "postStitchedRecordingStatus": (
+            _PERSON, "showAudioTurnStorageFullNotice showAudioTurnStorageFullNotice",
+        ),
+        "visibilitychange": (_PERSON, "handsFreeBackgroundStopped voiceRecordingInterruptedDraft"),
     },
     "app.js": {
         **_CLIENTS,

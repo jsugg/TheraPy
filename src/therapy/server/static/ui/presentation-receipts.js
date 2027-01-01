@@ -9,6 +9,10 @@
   let retryTimer;
   const visible = () => document.visibilityState === "visible"
     && !document.documentElement.classList.contains("therapy-covered");
+  const audioEligible = () => {
+    const classes = document.documentElement.classList;
+    return !classes.contains("therapy-covered") || classes.contains("therapy-visual-only");
+  };
   const focusOpen = () => document.documentElement.classList.contains("focus-active");
 
   function onset(clockUs) {
@@ -25,7 +29,8 @@
   }
 
   function presentTurn({ sessionId, answerTurnId, ownerGeneration }, kind) {
-    if (!epoch || !visible() || !sessionId || !Number.isSafeInteger(answerTurnId) || answerTurnId <= 0) return false;
+    const permitted = kind === "audio_completed" ? audioEligible() : visible();
+    if (!epoch || !permitted || !sessionId || !Number.isSafeInteger(answerTurnId) || answerTurnId <= 0) return false;
     const key = JSON.stringify([sessionId, answerTurnId, ownerGeneration, kind]);
     if (presented.has(key)) return true;
     if (!pending.has(key)) {
@@ -44,7 +49,8 @@
   }
 
   async function post(key, receipt) {
-    if (receipt.inFlight || !visible() || (receipt.kind === "text_displayed" && focusOpen())) return;
+    const permitted = receipt.kind === "audio_completed" ? audioEligible() : visible();
+    if (receipt.inFlight || !permitted || (receipt.kind === "text_displayed" && focusOpen())) return;
     receipt.inFlight = true;
     try {
       const response = await fetch("/api/presentation-receipts", {

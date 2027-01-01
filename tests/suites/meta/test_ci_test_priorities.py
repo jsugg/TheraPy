@@ -144,6 +144,27 @@ def test_workspace_access_and_memory_review_are_cross_feature_checks(
     assert "src/therapy/server/static/app.js" in result["unmapped_changes"]
 
 
+@pytest.mark.parametrize("source", [
+    "src/therapy/server/static/sw.js",
+    "src/therapy/server/static/ui/app-update.js",
+    "tests/suites/dom/test_one_unlock_per_launch.py",
+])
+def test_installed_update_advice_keeps_both_engines_and_shells(plan: Path, source: str) -> None:
+    notice = "tests/suites/dom/test_pwa_launch_notice.py"
+    nodes = priorities.inventory(plan)
+    assert notice in priorities.recommend(nodes, [source])["missing_tests"]
+    nodes.update(
+        f"{notice}::test_launch_announces_a_new_release_once[{engine}-{shell}]"
+        for engine in ("chromium", "webkit")
+        for shell in ("v61", "v62")
+    )
+    report = priorities.recommend(nodes, [source])
+    assert report["priority_files"][notice] == {"count": 4, "reasons": ["app updates"]}
+    assert notice not in report["missing_tests"]
+    assert report["full_suite_required"] is True
+    assert notice not in priorities.recommend(nodes, [f"other/{source}"])["priority_files"]
+
+
 def test_feature_paths_exist_in_the_checkout() -> None:
     root = Path(__file__).resolve().parents[3]
     for sources, tests in priorities.FEATURES.values():
@@ -191,6 +212,34 @@ def test_exact_cases_use_only_collected_shard_priorities(plan: Path) -> None:
     assert result["priority_count"] == 5
     assert result["unmapped_changes"] == ["unrelated.py"]
     assert result["full_suite_required"] is True
+
+
+@pytest.mark.parametrize(
+    "script", ["capture-runtime", "ordered-dispatch", "recovery-store", "voice-outbox"]
+)
+def test_reload_advice_includes_pending_and_late_ack_when_collected(plan: Path, script: str) -> None:
+    source = f"src/therapy/server/static/capture-v62/{script}.js"
+    pending = "tests/suites/e2e/test_a_pending_voice_turn_does_not_survive_a_reload.py"
+    late = "tests/suites/e2e/test_a_reload_keeps_my_message_waiting_until_its_words_are_back.py"
+    nodes = priorities.inventory(plan)
+    missing = priorities.recommend(nodes, [source])
+    assert {pending, late} <= set(missing["missing_tests"])
+    assert pending not in missing["priority_files"]
+    assert late not in missing["priority_files"]
+
+    extra = plan / "e2e.json"
+    turn = f"{pending}::test_a_pending_voice_turn_resolves_within_budget_after_a_reload"
+    ack = f"{late}::test_a_reload_after_a_late_ack_keeps_my_message_waiting"
+    extra.write_text(json.dumps([f"{turn}[race]", f"{turn}[stranded]", ack]))
+    nodes = priorities.inventory(plan, extra)
+    report = priorities.recommend(nodes, [source])
+    assert report["priority_files"][pending] == {"count": 2, "reasons": ["voice reload"]}
+    assert report["priority_files"][late] == {"count": 1, "reasons": ["voice reload"]}
+    assert not {pending, late}.intersection(report["missing_tests"])
+    assert report["priority_count"] == missing["priority_count"] + 3
+    assert report["full_suite_required"] is True
+    unrelated = priorities.recommend(nodes, [f"other/{script}.js"])
+    assert not {pending, late}.intersection(unrelated["priority_files"])
 
 
 @pytest.mark.parametrize("script", ["ordered-dispatch", "voice-stream-transport", "capture-runtime"])
@@ -254,3 +303,73 @@ def test_smart_turn_advice_distinguishes_smoke_from_the_full_sweep(plan: Path, p
     report = priorities.recommend(nodes, [path])
     assert report["priority_cases"] == {smoke: ["Smart Turn fallback"]}
     assert (endpoint in report["priority_files"]) == (path == endpoint)
+
+
+@pytest.mark.parametrize(
+    "source", ["src/therapy/integrations/pipecat/pipeline.py", "src/therapy/voice/peer_admission.py"]
+)
+def test_voice_ingress_advice_preserves_turn_identity_and_admission(plan: Path, source: str) -> None:
+    pipeline = "tests/suites/integration/test_voice_turn_pipeline.py"
+    lock = "tests/suites/integration/test_accounts_voice_channel_lock.py"
+    suspended = f"{pipeline}::test_a_suspended_turn_end_cannot_consume_the_next_turn"
+    cases = {
+        f"{suspended}[new-a]",
+        f"{suspended}[duplicate-a]",
+        f"{pipeline}::test_back_to_back_audio_turns_are_each_confirmed_as_themselves",
+        f"{pipeline}::test_a_silent_turn_cannot_lend_its_id_to_the_next_turn",
+        f"{lock}::test_a_held_turn_begun_before_the_lock_is_refused_at_its_end",
+        f"{lock}::test_a_held_turn_still_admitted_at_its_end_is_taken",
+    }
+    nodes = priorities.inventory(plan)
+    assert priorities.recommend(nodes, [source])["unmapped_changes"] == [source]
+    nodes.update(cases | {f"{pipeline}::test_unrelated", f"{lock}::test_unrelated"})
+    result = priorities.recommend(nodes, [source])
+    assert result["priority_cases"] == {case: ["voice ingress"] for case in cases}
+    assert result["unmapped_changes"] == []
+    assert result["priority_count"] == len(cases) + 3
+    assert result["full_suite_required"] is True
+    assert not priorities.recommend(nodes, [f"other/{source}"])["priority_cases"]
+    for path, count in [(pipeline, 4), (lock, 2)]:
+        changed = priorities.recommend(nodes, [path])
+        assert changed["priority_cases"] == result["priority_cases"]
+        assert changed["priority_files"][path]["count"] == count + 1
+        assert changed["priority_count"] == len(cases) + 4
+
+
+def test_capture_observer_advice_keeps_delivery_variants(plan: Path) -> None:
+    source = "tests/suites/dom/voice_capture_observer.py"
+    refusal = (
+        "tests/suites/dom/test_a_fault_the_app_can_repair_is_not_told.py"
+        "::test_a_message_the_server_would_not_have_now_goes_again_by_itself"
+    )
+    recovery = "tests/suites/dom/test_voice_unsent_recovery.py"
+    settlement = f"{recovery}::test_late_server_settlement_removes_recovery_audio_and_its_bubble"
+    tap = "tests/suites/dom/test_voice_modes_use_the_acked_path.py::test_a_latched_tap_turn_is_delivered_as_one_buffered_turn"
+    cases = {f"{refusal}[{reason}]" for reason in ("warming", "storage_full", "storage_unavailable", "incomplete")}
+    cases.update({tap, f"{settlement}[ack]", f"{settlement}[transcript]"})
+    nodes = priorities.inventory(plan)
+    assert priorities.recommend(nodes, [source])["unmapped_changes"] == [source]
+    nodes.update(cases | {f"{settlement}_other[ack]"})
+    report = priorities.recommend(nodes, [source])
+    assert report["priority_cases"] == {case: ["voice delivery"] for case in cases}
+    assert report["unmapped_changes"] == []
+    assert report["full_suite_required"] is True
+    assert priorities.recommend(nodes, [source, recovery])["priority_count"] == len(cases) + 4
+    assert not priorities.recommend(nodes, [f"other/{source}"])["priority_cases"]
+
+
+@pytest.mark.parametrize("source", [
+    "src/therapy/server/static/capture-v62/voice-outbox.js",
+    "tests/suites/unit/voice-outbox.test.mjs",
+])
+def test_outbox_advice_names_the_collected_node_wrapper(plan: Path, source: str) -> None:
+    case = "tests/suites/unit/test_voice_outbox.py::test_the_voice_outbox_delivers_what_the_page_kept"
+    nodes = priorities.inventory(plan)
+    nodes.add(f"{case}_other")
+    assert not priorities.recommend(nodes, [source])["priority_cases"]
+    nodes.add(case)
+    report = priorities.recommend(nodes, [source])
+    assert report["priority_cases"] == {case: ["voice outbox"]}
+    assert report["unmapped_changes"] == []
+    assert report["full_suite_required"] is True
+    assert not priorities.recommend(nodes, [f"other/{source}"])["priority_cases"]

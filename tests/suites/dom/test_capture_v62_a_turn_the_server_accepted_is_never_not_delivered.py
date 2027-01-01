@@ -224,10 +224,16 @@ def test_a_hide_while_the_post_is_in_flight_sends_the_turn_whole_on_the_channel(
     assert len(server.posts) == 1, server.posts
     turn_id, posted_samples = server.posts[0]
     assert not [m for m in app.sent_on_every_peer() if m.get("phase") == "chunk"], "sent before the hide"
+    # A benign tab switch keeps the live POST running; leaving the page (pagehide)
+    # falls back immediately to the still-open DataChannel so the turn is never lost.
     app.page.evaluate("""() => {
         Object.defineProperty(document, "hidden", {configurable: true, value: true});
         Object.defineProperty(document, "visibilityState", {configurable: true, value: "hidden"});
         document.dispatchEvent(new Event("visibilitychange"));
+    }""")
+    assert not [m for m in app.sent_on_every_peer() if m.get("phase") == "chunk"], "aborted live post on benign tab switch"
+    app.page.evaluate("""() => {
+        window.dispatchEvent(new PageTransitionEvent("pagehide"));
     }""")
     on_wire = [m for m in app.sent_on_every_peer() if m.get("type") == "audio_turn" and m.get("turn_id") == turn_id]
     chunks = [m for m in on_wire if m.get("phase") == "chunk"]

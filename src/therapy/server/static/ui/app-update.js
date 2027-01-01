@@ -30,6 +30,7 @@
   let legacyControllerUpdateNeeded = false;
   let explicitReload = false;
   let notice;
+  let checkedInstalledUpdate = false;
   const announced = new Set();
   const guards = new Set();
 
@@ -106,7 +107,7 @@
     });
 
     if (!visible()) markHidden();
-    void queryController();
+    void queryController().then(offerUpdate);
     void registerWorker().catch(() => {});
   }
 
@@ -205,9 +206,11 @@
 
   async function queryWaiting() {
     const worker = registration?.waiting;
-    if (!worker || !hadController) return;
-    const response = await queryWorker(worker, { type: "sw_version" });
+    if (!worker || !navigator.serviceWorker.controller) return;
+    const response = await queryWorker(worker, { type: "sw_version" }, SERVER_TIMEOUT_MS);
     if (registration.waiting !== worker || typeof response?.version !== "string") return;
+    // A first visit can be claimed and then receive its next release without navigating.
+    hadController = true;
     const newlyWaiting = waitingWorker !== worker;
     waitingWorker = worker;
     waitingVersion = response.version;
@@ -238,6 +241,7 @@
       acceptVersion(response?.version);
     }
     if (registration?.waiting) await queryWaiting();
+    else if (navigator.serviceWorker?.controller === controller) return response?.version;
   }
 
   async function waitForLatestWorker(expectedShell) {
@@ -298,7 +302,7 @@
       };
       const timeout = setTimeout(() => done("failed"), ACTIVATION_TIMEOUT_MS);
       worker.addEventListener?.("statechange", check);
-      void queryWorker(worker, { type: "SKIP_WAITING" }, SERVER_TIMEOUT_MS).then((response) => {
+      void queryWorker(worker, { type: "SKIP_WAITING" }, ACTIVATION_TIMEOUT_MS).then((response) => {
         if (response?.reason === "other_tabs") return done("other_tabs");
         if (response?.accepted === false) return done("failed");
         check();
@@ -375,8 +379,25 @@
     }
   }
 
+  async function announceInstalledUpdate() {
+    if (checkedInstalledUpdate || !hadController || !pageShellVersion || blocked()) return;
+    checkedInstalledUpdate = true;
+    try {
+      if (!await caches.has(pageShellVersion)) return;
+      const cache = await caches.open(pageShellVersion);
+      if (!await cache.delete("/.therapy-updated")) return;
+    } catch {
+      return;
+    }
+    feedback("updateApplied", "app-updated");
+  }
+
   function offerUpdate() {
-    if (!isAvailable() || !visible() || wake || reloading || !window.Toast || !window.I18n) return;
+    if (!visible() || wake || reloading || !window.Toast || !window.I18n) return;
+    if (!isAvailable()) {
+      void announceInstalledUpdate();
+      return;
+    }
     if (blocked()) {
       if (notice) {
         notice.cancel();
@@ -440,8 +461,9 @@
       ? config.isSafeToRefresh()
       : wake === foreground && (foreground.longAbsence || config.isEmptyHome()) && config.isSafeToAutoRefresh();
     const updateFailed = () => { if (manual) feedback("updateRetryNotice", "app-update-retry"); };
-    const ready = () => {
+    const ready = (serverShell) => {
       if (!visible() || blocked()) return false;
+      if (targetVersion === serverShell) target = serverShell;
       if (targetVersion !== target) {
         updateFailed();
         return false;
@@ -468,14 +490,28 @@
     try {
       const serverShell = await fetchServerShell();
       if (!serverShell || !config.hasNetwork()) return failed();
-      if (!ready()) return;
+      // The foreground install can overtake either the fetch or its worker version reply.
+      if (registration?.waiting && registration.waiting !== waitingWorker) await queryWaiting();
+      if (!ready(serverShell)) return;
       if (waitingWorker && registration?.waiting === waitingWorker && waitingVersion && serverShell !== waitingVersion) {
         await waitForLatestWorker(serverShell);
-        if (targetVersion && targetVersion !== pageShellVersion) target = targetVersion;
-        if (!ready()) return;
+        if (!ready(serverShell)) return;
       }
-      if (waitingWorker && registration?.waiting === waitingWorker) {
-        const outcome = await activateWaiting(waitingWorker);
+      if (registration?.waiting) {
+        const worker = registration.waiting;
+        if (worker !== waitingWorker) return updateFailed();
+        let outcome = await activateWaiting(worker);
+        if (outcome === "failed" && worker.state === "redundant") {
+          // Follow one replacement, only if it is the release the server just confirmed.
+          const activeVersion = await queryController();
+          if (registration.waiting && registration.waiting !== worker &&
+              registration.waiting === waitingWorker && waitingVersion === serverShell) {
+            if (!ready(serverShell)) return;
+            outcome = await activateWaiting(waitingWorker);
+          } else if (!registration.waiting && activeVersion === serverShell) {
+            outcome = "ok";
+          }
+        }
         if (outcome === "other_tabs") {
           if (manual) feedback("updateOtherTabsNotice", "app-update-other-tabs");
           return;
@@ -483,7 +519,7 @@
         if (outcome !== "ok") return updateFailed();
         waitingWorker = undefined;
         waitingVersion = null;
-        if (!ready()) return;
+        if (!ready(serverShell)) return;
       }
       if (!manual && !canAutoReload(target, true)) return;
       reloading = true;

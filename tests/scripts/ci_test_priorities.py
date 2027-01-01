@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import TypedDict, cast
 
 from tests.scripts.ci_shard_tests import (
+    _RELOAD_PATHS,  # pyright: ignore[reportPrivateUsage]
     _dom_priorities,  # pyright: ignore[reportPrivateUsage]
     _priority_nodes,  # pyright: ignore[reportPrivateUsage]
     detect_changed_files,
@@ -141,8 +142,21 @@ FEATURES: dict[str, tuple[set[str], set[str]]] = {
             "unit/sw_precache_graph",
             "unit/shell_manifest",
             "dom/manual_update_activation",
+            "dom/one_unlock_per_launch",
+            "dom/pwa_launch_notice",
             "dom/pwa_hybrid_auto_refresh",
             "e2e/pwa_installability",
+        },
+    ),
+    "voice reload": (
+        {
+            path.removeprefix("src/therapy/")
+            for path in _RELOAD_PATHS
+            if path.startswith("src/therapy/")
+        },
+        {
+            "e2e/a_pending_voice_turn_does_not_survive_a_reload",
+            "e2e/a_reload_keeps_my_message_waiting_until_its_words_are_back",
         },
     ),
     "voice capture": (
@@ -173,7 +187,24 @@ _REPLAY = "tests/suites/dom/test_capture_v62_begin_says_whether_the_recording_is
 _REVIEW = "tests/suites/dom/test_review_queue.py"
 _READER = "tests/suites/unit/test_backup_reader.py"
 _ENDPOINT = "tests/suites/unit/test_capture_smart_turn_endpoint.py"
+_PIPELINE = "tests/suites/integration/test_voice_turn_pipeline.py"
+_ADMISSION = "tests/suites/integration/test_accounts_voice_channel_lock.py"
 _CASES = {
+    "voice ingress": (
+        {
+            "src/therapy/integrations/pipecat/pipeline.py",
+            "src/therapy/voice/peer_admission.py",
+            _PIPELINE,
+            _ADMISSION,
+        },
+        {
+            f"{_PIPELINE}::test_a_suspended_turn_end_cannot_consume_the_next_turn",
+            f"{_PIPELINE}::test_back_to_back_audio_turns_are_each_confirmed_as_themselves",
+            f"{_PIPELINE}::test_a_silent_turn_cannot_lend_its_id_to_the_next_turn",
+            f"{_ADMISSION}::test_a_held_turn_begun_before_the_lock_is_refused_at_its_end",
+            f"{_ADMISSION}::test_a_held_turn_still_admitted_at_its_end_is_taken",
+        },
+    ),
     "Smart Turn fallback": (
         {
             "src/therapy/server/static/capture-v62/capture-core.js",
@@ -181,6 +212,24 @@ _CASES = {
             _ENDPOINT,
         },
         {f"{_ENDPOINT}::test_smart_turn_fallback_smoke"},
+    ),
+    "voice outbox": (
+        {
+            "src/therapy/server/static/capture-v62/voice-outbox.js",
+            "tests/suites/unit/voice-outbox.test.mjs",
+        },
+        {"tests/suites/unit/test_voice_outbox.py::test_the_voice_outbox_delivers_what_the_page_kept"},
+    ),
+    "voice delivery": (
+        {"tests/suites/dom/voice_capture_observer.py"},
+        {
+            "tests/suites/dom/test_a_fault_the_app_can_repair_is_not_told.py"
+            "::test_a_message_the_server_would_not_have_now_goes_again_by_itself",
+            "tests/suites/dom/test_voice_unsent_recovery.py"
+            "::test_late_server_settlement_removes_recovery_audio_and_its_bubble",
+            "tests/suites/dom/test_voice_modes_use_the_acked_path.py"
+            "::test_a_latched_tap_turn_is_delivered_as_one_buffered_turn",
+        },
     ),
     "voice replay": (
         {

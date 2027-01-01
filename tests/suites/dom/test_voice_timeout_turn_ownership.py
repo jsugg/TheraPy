@@ -1,5 +1,6 @@
 """A first-PCM timeout belongs to the stalled voice gesture."""
 
+import re
 from os import getenv
 from pathlib import Path
 
@@ -78,12 +79,23 @@ def _press(app: AppHarness) -> None:
     )
 
 
+def assert_typed_submission(app: AppHarness, text: str) -> None:
+    bubble = app.page.locator("#chat .msg.user[data-typed-turn]").last
+    submission = bubble.get_attribute("data-rtc-submission-id")
+    assert submission
+    assert re.fullmatch(r"webrtc-text:[0-9a-f]+", submission)
+    sent = app.sent()
+    expected = {"type": "user_text", "text": text, "client_turn_id": submission}
+    assert sent[-1] == expected
+    assert [item for item in sent if item.get("type") == "user_text"] == [expected]
+
+
 def _type_during_hold(app: AppHarness, text: str) -> None:
     page = app.page
     page.locator("#text-toggle").press("Enter")
     page.locator("#text").fill(text)
     page.locator("#text").press("Enter")
-    assert app.sent()[-1] == {"type": "user_text", "text": text}
+    assert_typed_submission(app, text)
 
 
 def _turn_report(app: AppHarness, state: str, reason: str | None = None) -> None:
@@ -111,7 +123,7 @@ def test_voice_timeout_while_typed_is_in_flight(app: AppHarness, typed_first: bo
     page = _prepare(app)
     if typed_first:
         app.type_message("Typed before the stalled voice press")
-        assert app.sent()[-1] == {"type": "user_text", "text": "Typed before the stalled voice press"}
+        assert_typed_submission(app, "Typed before the stalled voice press")
         _turn_report(app, "answering")
         assert app.turn == {"state": "answering", "reason": None}
         _press(app)

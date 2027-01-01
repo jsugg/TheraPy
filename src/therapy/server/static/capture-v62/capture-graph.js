@@ -43,11 +43,23 @@ function renderEngine() {
   return /Firefox\//.test(ua) ? "firefox" : /AppleWebKit/.test(ua) && !/Chrome\//.test(ua) ? "webkit" : "unknown";
 }
 
+// A task switch between the two reads can look like a wall clock change.
+function sampleRenderClock() {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const beforeMs = performance.now();
+    const wallMs = Date.now();
+    const afterMs = performance.now();
+    if (afterMs - beforeMs <= WALL_CLOCK_TICK_MS) return {wallMs, offsetMs:wallMs - afterMs};
+  }
+  return null;
+}
+
 export class CaptureGraph {
   #session;
   #source = null;
   #sources = new Map();
   #nextSource = 0;
+  #allowBackgroundCapture;
   #clockLease = null;
   #clockBounds = null;
   #hasClockBounds = false;
@@ -87,11 +99,13 @@ export class CaptureGraph {
     createContext = () => producer === "native-marked"
       ? new AudioContext({sampleRate: RENDER_RATE}) : new AudioContext(),
     workletSource = renderWorkletSource, coldMicrophone = null,
+    allowBackgroundCapture = () => false,
   }) {
     this.#onEffect = onEffect;
     this.#onInput = onInput;
     this.#onClose = onClose;
     this.#canRecover = canRecover;
+    this.#allowBackgroundCapture = typeof allowBackgroundCapture === "function" ? allowBackgroundCapture : () => false;
     this.#timers = timers;
     this.#createProcessor = createProcessor;
     this.#createGenerator = createGenerator;
@@ -201,7 +215,10 @@ export class CaptureGraph {
       this.#render.hidden = event => {
         // A graph closed earlier in this pagehide is still waiting for its worklet's reply.
         if (this.#closed) { if (event.type === "pagehide") this.#closeRenderContext(); }
-        else if (event.type === "pagehide" || document.visibilityState === "hidden") this.#suspendRender(event);
+        else if (event.type === "pagehide") this.#suspendRender(event);
+        else if (document.visibilityState === "hidden" && !this.#allowBackgroundCapture()) {
+          this.#suspendRender(event);
+        }
       };
       document.addEventListener("visibilitychange", this.#render.hidden);
       window.addEventListener("pagehide", this.#render.hidden);
@@ -338,8 +355,9 @@ export class CaptureGraph {
     const source = this.#source;
     if (!block.present || source?.sourceEpoch !== block.sourceEpoch || source?.frameEpoch !== block.epoch
       || !Number.isFinite(source.renderWallOffsetMs)) return;
-    const wallMs = Date.now();
-    const offsetMs = wallMs - performance.now();
+    const sample = sampleRenderClock();
+    if (!sample) return;
+    const {wallMs, offsetMs} = sample;
     // Clock changes invalidate this timing proof. The frame mapping still owns the cut.
     if (Math.abs(offsetMs - source.renderWallOffsetMs) > 2 * WALL_CLOCK_TICK_MS
       || block.openedWallMs > wallMs) return;
@@ -606,7 +624,7 @@ export class CaptureGraph {
     }
     const {context, node} = render;
     const renderWallOffsetMs = !render.native && this.#coldPress && Number.isFinite(microphoneDeliveredUs)
-      ? Date.now() - performance.now() : null;
+      ? sampleRenderClock()?.offsetMs ?? null : null;
     if (render.native) for (const old of this.#sources.values()) if (old.id !== id) this.#stopClone(old.id, true);
     clone.addEventListener("ended", event => this.#cloneEnded(id, clone, event));
     const channel = new MessageChannel();

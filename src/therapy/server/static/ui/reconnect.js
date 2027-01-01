@@ -48,9 +48,17 @@
 
   /* A hidden page and a phone without a network try nothing: the OS holds their
    * networking. The retry asked for meanwhile waits here, and goes out at once,
-   * with its patience whole, when they are back. */
+   * with its patience whole, when they are back. Voice sessions can explicitly
+   * opt into background recovery via `setAllowHidden` while staying silent on
+   * `gaveUp` until the owner returns. */
   let lastRun = null;
   let deferred = null;
+  let allowHiddenPredicate = null;
+
+  function isHardLocked() {
+    const classes = document.documentElement.classList;
+    return classes.contains("therapy-covered") && !classes.contains("therapy-visual-only");
+  }
 
   // The account gate's lock screen holds the page as surely as the OS does:
   // the server refuses every attempt with 423 until the owner unlocks.
@@ -58,6 +66,19 @@
     return document.visibilityState === "hidden"
       || document.documentElement.classList.contains("therapy-covered")
       || navigator.onLine === false;
+  }
+
+  function voiceHeld() {
+    if (navigator.onLine === false || isHardLocked()) return true;
+    if (document.visibilityState === "hidden") {
+      try {
+        if (typeof allowHiddenPredicate === "function" && allowHiddenPredicate()) return false;
+      } catch {
+        return true;
+      }
+      return true;
+    }
+    return false;
   }
 
   // Of a try that failed: `failingForMs` is how long it had been failing when that try began.
@@ -154,13 +175,15 @@
   /* Arrange the next attempt. The one before it, if there was one, has failed. */
   function schedule(run) {
     if (typeof run !== "function") return;
-    if (held()) {
+    if (voiceHeld()) {
       deferred = run;
       window.Transport?.observe({ recovering: true });
       return;
     }
     if (timer !== null) return;
-    if (startedAt !== 0 && gaveUp(attemptedAt - startedAt)) window.Transport?.observe({ gaveUp: true });
+    if (document.visibilityState === "visible" && startedAt !== 0 && gaveUp(attemptedAt - startedAt)) {
+      window.Transport?.observe({ gaveUp: true });
+    }
     arrange(run, delayAfter(attempts));
   }
 
@@ -206,7 +229,14 @@
   }
 
   function resume() {
-    if (held() || deferred === null) return;
+    if (voiceHeld()) return;
+    // Returning to visible after hidden retries resets outage patience so a
+    // phone whose background networking was held never greets the user with a banner.
+    if (document.visibilityState === "visible" && startedAt !== 0) {
+      startedAt = Date.now();
+      window.Transport?.observe({ gaveUp: false });
+    }
+    if (deferred === null) return;
     const run = deferred;
     deferred = null;
     console.info("[recovery] resumed");
@@ -214,10 +244,17 @@
     if (timer === null) arrange(run, 0);
   }
 
-  const settle = () => { if (held()) pause(); else resume(); };
+  function setAllowHidden(predicate) {
+    allowHiddenPredicate = typeof predicate === "function" ? predicate : null;
+  }
+
+  const settle = () => { if (voiceHeld()) pause(); else resume(); };
   document.addEventListener("visibilitychange", settle);
   window.addEventListener("pageshow", resume);
-  document.addEventListener("therapy:covered", pause);
+  document.addEventListener("therapy:covered", (event) => {
+    if (event?.detail?.visualOnly === true) return;
+    pause();
+  });
   document.addEventListener("therapy:uncovered", resume);
   window.addEventListener("offline", pause);
   window.addEventListener("online", resume);
@@ -233,6 +270,7 @@
     mayPass,
     delayAfter,
     patience,
+    setAllowHidden,
     get attempts() {
       return attempts;
     },

@@ -236,7 +236,13 @@ _CHECK_IN_PATHS = {
     "src/therapy/server/static/ui/memory.js",
     "tests/suites/dom/test_check_ins.py",
 }
-_UNLOAD_MODULE = "tests/suites/dom/test_capture_v62_a_hold_the_page_unloads_during_is_kept.py"
+_HANDOFF_MODULE = "tests/suites/dom/test_voice_mode_handoff.py"
+_DURABILITY_MODULES = {
+    _HANDOFF_MODULE,
+    "tests/suites/dom/test_capture_v62_a_hold_the_page_unloads_during_is_kept.py",
+    "tests/suites/dom/test_capture_pagehide.py",
+    "tests/suites/dom/test_capture_startup.py",
+}
 _DURABILITY_PATHS = {
     "src/therapy/server/static/capture-v62/app.js",
     "src/therapy/server/static/capture-v62/capture-core.js",
@@ -248,11 +254,29 @@ _DURABILITY_PATHS = {
     "src/therapy/server/static/capture-v62/native-frame-marker.js",
     "src/therapy/server/static/capture-v62/recovery-store.js",
     "src/therapy/server/static/capture-v62/turn-ledger.js",
-    _UNLOAD_MODULE,
+    *_DURABILITY_MODULES,
     "tests/suites/dom/capture_clock_checkpoint_refresh.mjs",
     "tests/suites/dom/test_capture_clock_checkpoint_refresh.py",
     "tests/suites/dom/ramp_microphone.py",
 }
+_RUNTIME_MODULE = "tests/suites/dom/test_capture_v62_runtime.py"
+_REOPEN_MODULE = "tests/suites/dom/test_voice_reopen_order.py"
+_RELOAD_PATHS = {
+    "src/therapy/server/static/capture-v62/capture-runtime.js",
+    "src/therapy/server/static/capture-v62/ordered-dispatch.js",
+    "src/therapy/server/static/capture-v62/recovery-store.js",
+    "src/therapy/server/static/capture-v62/voice-outbox.js",
+    _RUNTIME_MODULE,
+    _REOPEN_MODULE,
+}
+_RELOAD_CASES = {
+    f"{_RUNTIME_MODULE}::test_a_released_turn_waiting_behind_an_unacknowledged_turn_survives_reload[{checkpoint}]"
+    for checkpoint in ("released", "held", "absent")
+} | {f"{_RUNTIME_MODULE}::test_a_released_recording_past_the_replay_window_stays_available_after_another_reload"}
+_RELOAD_CASES.update(
+    f"{_RUNTIME_MODULE}::test_released_draft_waits_for_the_prior_live_upload[{settle}]"
+    for settle in ("ack", "expire", "pass")
+)
 _WATCHDOG_PATHS = {
     "scripts/watchdog.py",
     "src/therapy/server/static/ui/reconnect.js",
@@ -305,6 +329,10 @@ def _dom_priorities(changed: Sequence[str]) -> list[str]:
         groups.append("menu")
     if _DURABILITY_PATHS.intersection(changed):
         groups.append("durability")
+    if _RELOAD_PATHS.intersection(changed):
+        groups.append("reload")
+    if "src/therapy/server/static/capture-v62/app.js" in changed:
+        groups.append("mic")
     return groups
 
 
@@ -331,7 +359,18 @@ def _priority_nodes(nodeids: Sequence[str], groups: Sequence[str]) -> set[str]:
     if "menu" in groups:
         priority.update((REPO_ROOT / "tests/menu-regressions.txt").read_text(encoding="utf-8").splitlines())
     if "durability" in groups:
-        priority.update(n for n in nodeids if n.partition("::")[0] == _UNLOAD_MODULE)
+        priority.update(n for n in nodeids if n.partition("::")[0] in _DURABILITY_MODULES)
+        priority.add("tests/suites/dom/test_a_held_turn_before_the_mic_is_ready_is_not_lost.py::test_cold_worklet_clock_sampling")
+    if "reload" in groups:
+        priority.update(_RELOAD_CASES)
+        priority.update(n for n in nodeids if n.partition("::")[0] in {_HANDOFF_MODULE, _REOPEN_MODULE})
+    if "mic" in groups:
+        priority.update({
+            "tests/suites/dom/test_capture_v62_a_released_turn_drains_only_on_proof.py::"
+            "test_a_new_microphone_mid_hold_is_never_read_for_the_old_ones_turn",
+            "tests/suites/dom/test_voice_capture_arming.py::test_ended_conversation_releases_pending_flush_sender_ownership",
+            "tests/suites/dom/test_voice_turn_delivery.py::test_the_native_recorder_keeps_the_next_turn_after_reconnect",
+        })
     return priority
 
 
@@ -941,7 +980,7 @@ def run_with_disk_monitor(
 def rerun_voided_tests(command: Sequence[str], report_path: Path) -> int:
     """Run once more, by themselves, the tests a shard certified void (exit 98).
 
-    A second void or a red fails the shard. So does a run whose machine lost the microphone of
+    Only a pass clears a void. The shard also fails if the machine lost the microphone of
     more than one sound test in twenty: it proves nothing.
     """
     report = cast(dict[str, Any], json.loads(report_path.read_text(encoding="utf-8")))
@@ -969,12 +1008,16 @@ def rerun_voided_tests(command: Sequence[str], report_path: Path) -> int:
             for option, part in zip(options, command, strict=True)
         ]
         code = subprocess.run(again, check=False).returncode
+        if code == 0:
+            second = cast(dict[str, Any], json.loads(second_path.read_text(encoding="utf-8")))
+            outcomes = second["node_outcomes"]
+            if outcomes.keys() != voided.keys() or any(info["outcome"] != "passed" for info in outcomes.values()):
+                code = VOID_EXIT_STATUS
+            else:
+                report["node_outcomes"].update(outcomes)
+                report.update(void=0, exitstatus=0)
+                report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         lines.append("Each passed when run again." if code == 0 else "Run again, they did not all pass.")
-    if code == 0:
-        second = cast(dict[str, Any], json.loads(second_path.read_text(encoding="utf-8")))
-        report["node_outcomes"].update(second["node_outcomes"])
-        report.update(void=0, exitstatus=0)
-        report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print("\n".join(lines), flush=True)
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with Path(summary).open("a", encoding="utf-8") as handle:

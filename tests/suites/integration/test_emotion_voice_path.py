@@ -307,8 +307,14 @@ def test_no_tone_label_or_probability_reaches_anything_the_user_sees(
     pages = [client.get("/api/sessions"), client.get(f"/api/sessions/{session}")]
     assert [page.status_code for page in pages] == [200, 200]
     assert WORDS in pages[1].text
+    detail = pages[1].json()
+    for intake in detail["voice_intakes"]:
+        # The elapsed time can legitimately be 95 ms, independent of the model's 95% score.
+        age_ms = intake.pop("age_ms")
+        assert type(age_ms) is int
+        assert age_ms >= 0
     shown = "\n".join(
-        [json.dumps(transport.output_processor.messages, default=str), *(p.text for p in pages)]
+        [json.dumps(transport.output_processor.messages, default=str), pages[0].text, json.dumps(detail)]
     ).lower()
     for words in (
         *NOTE_WORDS, r"disgust", r"\b95\b", r"0\.95", r"top_label", r"label_set",

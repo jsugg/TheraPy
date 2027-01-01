@@ -1,10 +1,21 @@
+from pathlib import Path
+
 import pytest
-from playwright.sync_api import expect
+from playwright.sync_api import BrowserContext, expect
 
 from tests.suites.dom.harness import AppHarness, wait_for_client
 from tests.suites.dom.test_holiday_portraits import dom_browser as dom_browser
+from tests.suites.dom.test_one_unlock_per_launch import (
+    Origin,
+    _open,  # pyright: ignore[reportPrivateUsage]
+    _unlock,  # pyright: ignore[reportPrivateUsage]
+    wait_for_installed_update,
+)
+from tests.suites.dom.test_one_unlock_per_launch import origin as origin
+from tests.suites.dom.test_one_unlock_per_launch import phone as phone
 from tests.suites.dom.test_pwa_hybrid_auto_refresh import NEXT, ROW, UPDATE, UpdateApp
 from tests.suites.dom.test_pwa_hybrid_auto_refresh import update_app as update_app
+from therapy.server.shell_manifest import build_shell_manifest
 
 pytestmark = pytest.mark.dom
 
@@ -16,7 +27,13 @@ def waiting_update(app: UpdateApp, scenario: str) -> None:
       const worker = updateFixture.registration.waiting;
       const original = worker.postMessage;
       worker.postMessage = (message, ports) => {
+        if (scenario === 'slow-version' && message.type === 'sw_version') {
+          return setTimeout(() => original(message, ports), 650);
+        }
         if (message.type !== 'SKIP_WAITING') return original(message, ports);
+        if (scenario === 'slow-other-tabs') {
+          return setTimeout(() => ports[0].postMessage({accepted: false, reason: 'other_tabs'}), 3400);
+        }
         const finish = () => {
           worker.state = scenario === 'replaced' ? 'redundant' : 'activated';
           worker.dispatchEvent(new Event('statechange'));
@@ -27,6 +44,26 @@ def waiting_update(app: UpdateApp, scenario: str) -> None:
       };
     }""", [NEXT, scenario])
     expect(app.page.locator(UPDATE)).to_be_visible()
+
+
+def test_slow_waiting_worker_still_offers_refresh(update_app: UpdateApp) -> None:
+    waiting_update(update_app, "slow-version")
+    page = update_app.page
+    expect(page.locator(UPDATE + " .msg")).to_have_text("Update ready")
+    expect(page.locator(UPDATE + " .undo")).to_be_visible()
+    page.locator("#more").click()
+    expect(page.locator(ROW)).to_be_visible()
+    update_app.idle()
+
+
+def test_late_other_tabs_reply_explains_why_refresh_stopped(update_app: UpdateApp) -> None:
+    waiting_update(update_app, "slow-other-tabs")
+    page = update_app.page
+    page.locator(UPDATE + " .undo").click()
+    expect(page.locator(".toast.show .msg")).to_have_text(
+        "Close other TheraPy tabs to finish updating.", timeout=7500,
+    )
+    update_app.idle()
 
 
 @pytest.mark.parametrize("scenario", ["slow", "lost-reply"])
@@ -216,3 +253,99 @@ def test_explicit_browser_reload_promotes_waiting_worker_even_when_lock_holds_up
     assert len(update_app.calls) == 1
     assert len(update_app.navigations) == 1
 
+
+@pytest.mark.parametrize("origin", ["v62"], indirect=True)
+def test_refresh_after_unlock_follows_install_during_version_check(
+    phone: BrowserContext, origin: Origin, tmp_path: Path,
+) -> None:
+    page = _open(phone, origin, 1280)
+    wait_for_client(page)
+    _unlock(page)
+    origin.current = 1
+    page.evaluate("async () => { await (await navigator.serviceWorker.getRegistration()).update(); }")
+    wait_for_installed_update(page)
+    expect(page.locator(UPDATE)).to_be_visible()
+    root = tmp_path / "static"
+    styles = root / "styles.css"
+    styles.write_text(styles.read_text() + "\n/* A third release. */\n")
+    latest = build_shell_manifest(root, accounts_enabled=True)
+
+    def publish_during_check() -> None:
+        origin.releases = origin.releases[0], latest
+
+    page.expose_function("publishDuringCheck", publish_during_check)  # pyright: ignore[reportUnknownMemberType]
+    page.evaluate("""() => {
+      const fetch = window.fetch;
+      window.fetch = async (...args) => {
+        if (args[0] !== '/api/version') return fetch(...args);
+        await window.publishDuringCheck();
+        const response = await fetch(...args);
+        await new Promise(resolve => { window.returnVersion = resolve; });
+        return response;
+      };
+    }""")
+    registration = page.evaluate_handle("navigator.serviceWorker.ready")
+    previous = registration.evaluate_handle("r => r.waiting")
+    page.locator(UPDATE + " .undo").click()
+    page.wait_for_function("() => !!window.returnVersion", timeout=5000)
+    registration.evaluate("r => r.update()")
+    page.wait_for_function(
+        "([r, old]) => r.waiting?.state === 'installed' && r.waiting !== old",
+        arg=[registration, previous], timeout=15000,
+    )
+    page.evaluate("window.returnVersion()")
+    expect(page.locator('meta[name="therapy-shell-version"]')).to_have_attribute(
+        "content", latest.cache_name, timeout=15000,
+    )
+    page.wait_for_load_state("domcontentloaded")
+    page.wait_for_function("TherapyAccountGate.settled")
+    expect(page.locator("#mic")).to_be_visible()
+    assert len(origin.documents) == 2
+    assert (origin.unlocks, origin.relocks) == (1, 1)
+
+
+@pytest.mark.parametrize("phase", ["waiting", "activating", "active"])
+def test_refresh_follows_a_replacement_worker(update_app: UpdateApp, phase: str) -> None:
+    update_app.state("openSessionId = 'reading'")
+    page = update_app.page
+    page.evaluate("""([phase, latest]) => {
+      updateFixture.install('therapy-shell-test-intermediate');
+      const {registration} = updateFixture;
+      const old = registration.waiting;
+      const post = old.postMessage;
+      const replace = () => {
+        if (phase === 'active') {
+          registration.waiting = null;
+          updateFixture.changeController(latest);
+        } else {
+          updateFixture.install(latest);
+          const worker = registration.waiting;
+          const send = worker.postMessage;
+          worker.postMessage = (message, ports) => {
+            if (message.type === 'SKIP_WAITING') sessionStorage.setItem('activated', latest);
+            send(message, ports);
+          };
+        }
+        old.state = 'redundant';
+        old.dispatchEvent(new Event('statechange'));
+      };
+      if (phase === 'waiting') {
+        const fetch = window.fetch;
+        window.fetch = async (...args) => {
+          const response = await fetch(...args);
+          if (args[0] === '/api/version') replace();
+          return response;
+        };
+      } else {
+        old.postMessage = (message, ports) => {
+          if (message.type === 'SKIP_WAITING') replace();
+          else post(message, ports);
+        };
+      }
+    }""", [phase, NEXT])
+    with page.expect_navigation(wait_until="commit", timeout=5000):
+        page.locator(UPDATE + " .undo").click()
+    wait_for_client(page)
+    if phase != "active":
+        assert page.evaluate("sessionStorage.getItem('activated')") == NEXT
+    assert len(update_app.calls) == len(update_app.navigations) == 1

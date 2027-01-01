@@ -71,7 +71,10 @@ _SCENARIO = r"""
     setHidden(false);
     busy(300);
   }
-  if (GRAPH_HANDLER) disconnectConversationForHiddenPage = () => Promise.resolve();
+  if (GRAPH_HANDLER) {
+    disconnectConversationForHiddenPage = () => Promise.resolve();
+    if (typeof parkVoiceCaptureForHiddenPage === 'function') parkVoiceCaptureForHiddenPage = () => {};
+  }
   state.active = true;
   state.begin = performance.now();
   if (scenario.startsWith('visible-park')) {

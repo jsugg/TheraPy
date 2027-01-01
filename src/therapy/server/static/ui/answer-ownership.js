@@ -261,6 +261,9 @@ function applyDurableAssistantEvent(message, channel) {
   if (!transcriptEventInSnapshot(merged) && !upgradePersistedMessage(merged.role, merged.text, merged)) {
     addMessage(merged.role, merged.text, merged.language, merged);
   }
+  if (typeof noteDurableAssistantTurn === "function") {
+    noteDurableAssistantTurn(merged, attachment);
+  }
   if (attachment) return;
   if (sessionId === openSessionId && typeof message.display_token === "string"
       && channel.readyState === "open") {
@@ -603,6 +606,13 @@ function showVoiceRecovery(intake) {
 
 function reconcileCanonicalVoiceTurns(turns) {
   for (const turn of turns || []) {
+    if (
+      turn?.role === "user" && turn.id != null
+      && typeof turn.client_turn_id === "string" && turn.client_turn_id
+      && typeof noteOwedUserRowId === "function"
+    ) {
+      noteOwedUserRowId(turn.client_turn_id, turn.id);
+    }
     // Match already-rendered durable turns by (session_id, id) FIRST across both
     // voice and text turns so an echoed typed turn carrying a webrtc-text:*
     // client_turn_id is settled in place rather than treated as a new recording.
@@ -610,6 +620,9 @@ function reconcileCanonicalVoiceTurns(turns) {
       const drawn = messageForTurn(turn.session_id, turn.id);
       if (drawn) {
         settleDrawnRow(drawn, turn);
+        if (turn.role === "assistant" && typeof noteDurableAssistantTurn === "function") {
+          noteDurableAssistantTurn(turn);
+        }
         if (typeof turn.client_turn_id === "string" && turn.client_turn_id) {
           if (!durableVoiceNotices.has(turn.client_turn_id)) {
             forgetAudioTurnFirstRender(turn.client_turn_id);
@@ -702,6 +715,9 @@ function reconcileCanonicalVoiceTurns(turns) {
       }
     }
     addMessage(turn.role, turn.text, turn.language, turn);
+    if (turn.role === "assistant" && typeof noteDurableAssistantTurn === "function") {
+      noteDurableAssistantTurn(turn);
+    }
   }
 }
 
@@ -1028,6 +1044,7 @@ async function readLanding(landing, askedOn, viewGeneration) {
 }
 
 async function showLanding(landing, askedOn) {
+  landing.receivedAtMs ??= performance.now();
   const viewGeneration = conversationViewGeneration;
   if (landing.sessionId !== openSessionId) {
     noteLanding(landing, "another conversation");
@@ -1051,6 +1068,10 @@ function acknowledgeLandingInView(landing, askedOn, viewGeneration, reading = nu
   }
   if (!transcriptInView()) {
     awaitLandingView(landing, askedOn, viewGeneration);
+    if (document.visibilityState === "hidden" && typeof acknowledgeHiddenLandingIfAudible === "function") {
+      void acknowledgeHiddenLandingIfAudible(landing, askedOn, viewGeneration, reading);
+      return;
+    }
     noteLanding(
       landing,
       document.visibilityState === "visible" ? "transcript covered" : "out of view",
@@ -1081,6 +1102,11 @@ async function hearLandingThenAcknowledge(landing, askedOn, viewGeneration, read
     }
     if (landingAckSuperseded(landing, askedOn, viewGeneration)) return;
   }
+  if ((typeof speakerOverride !== "undefined" && !speakerOverride)
+    || (typeof isHardLocked === "function" && isHardLocked())) {
+    noteLanding(landing, "not heard");
+    return;
+  }
   noteLanding(landing, "playing");
   let heard = false;
   try {
@@ -1091,9 +1117,17 @@ async function hearLandingThenAcknowledge(landing, askedOn, viewGeneration, read
   } catch (error) {
     console.warn("[landing] could not play the answer it landed with", error);
   }
-  if (!heard) {
+  const stillAllowed = (typeof speakerOverride === "undefined" || speakerOverride)
+    && !(typeof isHardLocked === "function" && isHardLocked());
+  const audiblyPlaying = window.Companion?.isPlayingArchivedAudibly
+    ? window.Companion.isPlayingArchivedAudibly(reply)
+    : true;
+  if (!heard || !stillAllowed || !audiblyPlaying) {
     noteLanding(landing, "not heard");
     return;
+  }
+  if (typeof noteArchivedReplyStarted === "function" && reply?.dataset?.turnId) {
+    noteArchivedReplyStarted(landing.sessionId, reply.dataset.turnId);
   }
   // Acked from the transcript meanwhile, or the page moved on: nothing more to say.
   if (!landingsAwaitingView.delete(landing.landingId)) return;
@@ -1109,7 +1143,7 @@ function holdRefusedTypedText(text, sourceChannel) {
     (pending) => pending.text === text && pending.channel === sourceChannel,
   );
   if (index < 0) return false;
-  const [{ element, timer, sessionId, ownershipToken }] = pendingTypedEchoes.splice(index, 1);
+  const [{ element, timer, sessionId, ownershipToken, clientTurnId }] = pendingTypedEchoes.splice(index, 1);
   clearTimeout(timer);
   element.removeAttribute("data-awaiting-echo");
   const targetSessionId = sessionId ?? null;
@@ -1121,6 +1155,7 @@ function holdRefusedTypedText(text, sourceChannel) {
   element.dataset.queued = "true";
   queuedMessages.push({
     text,
+    clientTurnId,
     sessionId: targetSessionId,
     ownershipToken,
     bubble: element,

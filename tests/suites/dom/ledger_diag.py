@@ -43,9 +43,15 @@ export class TurnLedger extends Shipped {
     if (event.type === "read") {
       const first = counts.get(event.source) ?? 0;
       if (!effects.some(e => e.type === "fault")) counts.set(event.source, first + event.pcm.length);
+      const recovered = Array.isArray(event.recoveredPcm) && event.recoveredPcm.length
+        ? event.recoveredPcm.map(part => ({at: first + part.at, first: part.first, n: part.pcm.length,
+            runs: part.pcm instanceof Int16Array ? runs(part.pcm) : null}))
+        : null;
       diag.reads.push({source: event.source, ts: event.timestampUs, first, n: event.pcm.length,
         rate: event.rate, renderUs: event.renderUs ?? null, frameBlocks: event.frameBlocks ?? null,
-        frameEpoch: event.frameEpoch ?? null, sourceEpoch: event.sourceEpoch ?? null, wall: at, runs: event.pcm instanceof Int16Array ? runs(event.pcm) : null});
+        frameEpoch: event.frameEpoch ?? null, sourceEpoch: event.sourceEpoch ?? null, wall: at,
+        runs: event.pcm instanceof Int16Array ? runs(event.pcm) : null,
+        ...(recovered ? {recovered} : {})});
     } else {
       const {type, id, source, atUs, nativeUs, lowerUs, upperUs, revision, frameMapping, pressUs} = event;
       diag.inputs.push({type, id: id ?? null, source: source ?? null, atUs: atUs ?? null,

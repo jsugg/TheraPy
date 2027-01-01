@@ -19,6 +19,7 @@ from tests.suites.dom.test_voice_timeout_turn_ownership import (
     _press,  # pyright: ignore[reportPrivateUsage]
     _turn_report,  # pyright: ignore[reportPrivateUsage]
     _wait_for_expiry,  # pyright: ignore[reportPrivateUsage]
+    assert_typed_submission,
 )
 from tests.suites.dom.test_voice_timeout_turn_ownership import (
     dom_browser as dom_browser,
@@ -57,7 +58,7 @@ def test_next_timeout_owns_display_after_chat_notice(app: AppHarness) -> None:
 
 def _finish_typed_before_expiry(app: AppHarness, text: str) -> None:
     page = app.page
-    assert app.sent()[-1] == {"type": "user_text", "text": text}
+    assert_typed_submission(app, text)
     assert app.turn == {"state": "sending", "reason": None}
     _turn_report(app, "answering")
     app.receive({"type": "transcript", "role": "assistant", "text": "Typed reply during the hold"})
@@ -89,9 +90,6 @@ def test_queued_text_starts_and_completes_during_cold_hold(app: AppHarness) -> N
     _press(app)
     assert app.turn == {"state": "idle", "reason": None}
     app.open_channel()
-    assert [item for item in app.sent() if item.get("type") == "user_text"] == [
-        {"type": "user_text", "text": text},
-    ]
     _finish_typed_before_expiry(app, text)
 
 

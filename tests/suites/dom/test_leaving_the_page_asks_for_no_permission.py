@@ -29,19 +29,25 @@ def client(shell: str, request: pytest.FixtureRequest) -> AppHarness:
     return cast("AppHarness", request.getfixturevalue("app"))
 
 
-@pytest.mark.parametrize("leaving", ["another tab", "closed"])
-def test_leaving_talks_only_to_the_pages_own_server(client: AppHarness, leaving: str) -> None:
+@pytest.mark.parametrize("leaving", ["another tab", "frozen", "closed"])
+def test_leaving_talks_only_to_the_pages_own_server(
+    shell: str, client: AppHarness, leaving: str
+) -> None:
     client.start_conversation()
     client.open_channel()
     client.drive("connected")
     asked: list[str] = []
     client.page.on("request", lambda request: asked.append(request.url))
 
-    with client.page.expect_request("**/api/voice/disconnect?*", timeout=8000):
+    def leave() -> None:
         client.page.evaluate(
             """leaving => {
                 if (leaving === "closed") {
                     dispatchEvent(new PageTransitionEvent("pagehide"));
+                    return;
+                }
+                if (leaving === "frozen") {
+                    document.dispatchEvent(new Event("freeze"));
                     return;
                 }
                 Object.defineProperty(document, "hidden", {configurable: true, value: true});
@@ -50,6 +56,17 @@ def test_leaving_talks_only_to_the_pages_own_server(client: AppHarness, leaving:
             }""",
             leaving,
         )
+
+    # In v62, benign tab hide keeps the voice conversation alive (no disconnect POST),
+    # while `pagehide` and `freeze` depart via `/api/voice/disconnect`.
+    expects_disconnect = (leaving == "closed") or (shell == "v62" and leaving == "frozen") or (
+        shell == "v61" and leaving == "another tab"
+    )
+    if expects_disconnect:
+        with client.page.expect_request("**/api/voice/disconnect?*", timeout=8000):
+            leave()
+    else:
+        leave()
     client.page.wait_for_timeout(500)
 
     own = urlsplit(ORIGIN).netloc

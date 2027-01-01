@@ -17,6 +17,7 @@ export class VoiceOutbox {
   #settled;
   #newSession;
   #publications;
+  #blocked;
   #accountId;
   #uploads = new AbortController();
   #busy = new Set();
@@ -31,13 +32,14 @@ export class VoiceOutbox {
   // when one would not have it now. `accountId()` returns null
   // for a local installation and undefined until the signed-in account is known.
   constructor({store, route, post, settled = () => {}, newSession = () => crypto.randomUUID().replaceAll("-", ""),
-    publications = async () => [], accountId = () => null}) {
+    publications = async () => [], blocked = () => false, accountId = () => null}) {
     this.#store = store;
     this.#route = route;
     this.#post = post;
     this.#settled = settled;
     this.#newSession = newSession;
     this.#publications = publications;
+    this.#blocked = blocked;
     this.#accountId = accountId;
     this.#unsubscribe = store.subscribe(() => this.pump());
     this.pump();
@@ -69,8 +71,14 @@ export class VoiceOutbox {
       // Only once saved, or where nothing can be saved: the store pins only what it holds.
       const memory = ["never-opened", "lost"].includes(this.#store.storageState);
       for (const {record, durable, sending} of this.#store.items()) {
+        // Keep interrupted latched/segmented drafts and continuity-faulted recordings
+        // outside automatic delivery/discard so the owner explicitly reviews, sends, or discards them.
+        if (record.effect?.segmentFault || (!wasReleased(record) && (record.effect?.latched === true || record.effect?.segmentCount > 0))) {
+          continue;
+        }
         if (belongs(record)) kept.push({
-          key: `record:${record.id}`, message: record, ready: !sending && (durable || memory),
+          key: `record:${record.id}`, message: record,
+          ready: !sending && (durable || memory) && (!wasReleased(record) || !this.#blocked(record.id, record)),
           send: () => this.#sendRecord(record, current, signal),
         });
       }
@@ -156,8 +164,11 @@ export class VoiceOutbox {
       this.#settled({id, session: destination, outcome: "gone"});
       return "done";
     }
-    const {turnId, session, pcm, persona, accountId, onset, captureMode} = intent;
-    const outcome = await this.#post({id: turnId, session, pcm, persona, accountId, onset, captureMode, signal});
+    const {turnId, session, pcm, persona, accountId, onset, captureMode, segmentCount} = intent;
+    const outcome = await this.#post({
+      id: turnId, session, pcm, persona, accountId, onset, captureMode, signal,
+      ...(segmentCount > 0 ? {segmentCount} : {}),
+    });
     if (!current()) return "later";
     if (outcome === "retry" || outcome === "refused") return outcome;
     this.#store.discard(id);
