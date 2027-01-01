@@ -238,6 +238,10 @@ for (const name of SPEECH) {
     assert.equal(r.payload.length, publication.end - publication.first);
     const differs = r.payload.findIndex((value, i) => value !== r.input[publication.first + i]);
     assert.equal(differs, -1, `published PCM differs from the captured input at sample ${publication.first + differs}`);
+    const {id, revision, first: start, end} = publication;
+    r.core.receive({type: 'published', id, revision});
+    const sealed = r.effects.filter(e => e.type === 'sealed' && e.id === id);
+    assert.deepEqual(sealed.map(e => [e.revision, e.first, e.end]), [[revision, start, end]]);
   });
 }
 

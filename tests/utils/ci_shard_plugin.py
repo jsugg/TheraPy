@@ -6,6 +6,7 @@ Inactive unless ``--ci-shard-file``, ``--ci-shard-report``, or ``--ci-collect-ou
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 from typing import cast
@@ -139,6 +140,9 @@ class _ShardRecorder:
         if report.failed:
             crash = getattr(report.longrepr, "reprcrash", None)
             message = getattr(crash, "message", None) or str(report.longrepr or "no failure details")
+            if len(message) > 300 and message.startswith("playwright."):
+                # Keep exception notes ahead of Playwright's log in the bounded summary.
+                message = re.sub(r"(?ms)^=+ logs =+\n(.*?)\n=+\n(.+)\Z", r"\2\n\1", message, count=1)
             reason = " ".join(message.split())[:300]
             outcome = "failed" if report.when == "call" else "error"
             self._pending_failures.setdefault(nodeid, []).append(f"{outcome} {nodeid} [{report.when}] {reason}")

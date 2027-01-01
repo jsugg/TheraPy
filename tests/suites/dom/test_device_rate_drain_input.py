@@ -33,7 +33,11 @@ def test_device_rate_drain_keeps_the_independently_observed_input(app: AppHarnes
       if(context.sampleRate!==rate) throw Error('wrong capture rate');
       const input=context.createBufferSource(),buffer=context.createBuffer(1,rate*2,rate);
       const values=buffer.getChannelData(0);
-      for(let i=0;i<values.length;i++)values[i]=-((i%period)+1)*step/32768;
+      // The 64-sample ramp alone makes adjacent 128-frame blocks identical.
+      for(let i=0;i<values.length;i++){
+        const tag=(Math.floor(i/128)*17)%1021;
+        values[i]=-(((i%period)+1)*step+tag)/32768;
+      }
       input.buffer=buffer;
       input.connect(captureGraph.ledger.renderNode);
       const first=Math.round(context.currentTime*rate)+512;
@@ -67,9 +71,13 @@ def test_device_rate_drain_keeps_the_independently_observed_input(app: AppHarnes
     blocks = [block for block in observed['raw'] if block['sourceEpoch']==epoch]
     positions: list[int] = []
     actual: list[int] = []
-    for block in blocks:
+    for index, block in enumerate(blocks):
         assert block['channel'] is not None
-        assert not positions or positions[-1]+1==block['stamp'], ('input gap',positions[-1:],block['stamp'])
+        assert not positions or positions[-1]+1==block['stamp'], (
+            'input stamp discontinuity', positions[-1]+1, block['stamp'], schedule, first,
+            release['frameMapping']['frameLow'],
+            [(b['stamp'], b['length'], (b['channel'] or [])[:1]) for b in blocks[index-1:index+4]],
+        )
         positions.extend(range(block['stamp'],block['stamp']+block['length']))
         actual.extend(int(max(-1,min(1,value))*(32768 if value<0 else 32767)) for value in block['channel'])
     if cutoff:
@@ -99,9 +107,13 @@ def test_device_rate_drain_keeps_the_independently_observed_input(app: AppHarnes
     assert first<=schedule['first']<end<schedule['end']
     low, high = positions.index(first), positions.index(end-1)+1
     assert positions[low:high]==list(range(first,end))
-    expected_raw = [-((frame-schedule['first'])%DEVICE_RAMP_PERIOD+1)*DEVICE_RAMP_STEP
-                    if schedule['first']<=frame<schedule['end'] else 0 for frame in range(first,end)]
+    expected_raw = [
+        -((i % DEVICE_RAMP_PERIOD + 1) * DEVICE_RAMP_STEP + (i // 128 * 17) % 1021) if i >= 0 else 0
+        for i in range(first - schedule['first'], end - schedule['first'])
+    ]
     assert actual[low:high]==expected_raw, 'fixture input differs from its independent schedule'
+    tags = actual[low + schedule['first'] - first:high:128]
+    assert len(set(tags)) == len(tags), 'the fixture must distinguish every 128-frame block'
     expected=expected_wire_pcm(expected_raw,rate)
     assert len(pcm)==len(expected), ('independent input end',first,end,len(pcm),len(expected))
     error=np.abs(np.asarray(pcm,dtype=np.int32)-expected)

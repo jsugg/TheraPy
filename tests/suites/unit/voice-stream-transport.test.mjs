@@ -545,6 +545,11 @@ test("reply_playing provenance follows capture sample positions and extends thro
   const digest = await pcmDigest(pubPcm);
   assert.equal(dispatch.publish({id: meta.id, owner: "owner", session, digest, rate: 16000, pcm: pubPcm, captureMode: "hands_free"},
     {capture, source: pubEffect.source, first: pubEffect.first, nativeRate: pubEffect.nativeRate, replyMarks: pubEffect.replyMarks}), true);
+  assert.equal(pubEffect.id, meta.id);
+  send({type: "published", id: pubEffect.id, revision: pubEffect.revision});
+  const sealed = posted.filter(m => m.type === "effect" && m.effect.type === "sealed" && m.effect.id === meta.id);
+  assert.deepEqual(sealed.map(({effect: e}) => [e.revision, e.first, e.end]),
+    [[pubEffect.revision, pubEffect.first, pubEffect.end]]);
   await endSent;
   assert.equal(socket.sent.at(-1).type, "turn_end");
   assert.equal(socket.sent.at(-1).end_sample, 9600);

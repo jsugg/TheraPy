@@ -25,15 +25,39 @@ def _told_unanswered(app: AppHarness) -> str:
     app.drive("connected")
     app.page.evaluate("""() => document.dispatchEvent(new CustomEvent(
         'therapy:voice-start', {detail: {mode: 'tap'}}))""")
-    app.page.wait_for_function("""() => (window.__rtc.channel()?.sent || [])
-        .map(JSON.parse).some((m) => m.type === 'audio_turn' && m.phase === 'begin')""")
+    wire = app.page.wait_for_function("""() => {
+        const channel = window.__rtc.channel();
+        return channel?.sent.map(JSON.parse).some(m => m.type === 'audio_turn' && m.phase === 'begin')
+            && channel;
+    }""")
     wait_until_heard(app)
     app.page.wait_for_timeout(400)
     app.page.evaluate("""() => document.dispatchEvent(new CustomEvent(
         'therapy:voice-end', {detail: {cancelled: false}}))""")
-    app.page.wait_for_function("""() => (window.__rtc.channel()?.sent || [])
-        .map(JSON.parse).some((m) => m.type === 'audio_turn' && m.phase === 'end')""")
-    turn = str(app.page.evaluate("() => [...audioTurnOutbox.keys()][0]"))
+    receipt = app.page.wait_for_function("""channel => {
+        const frames = channel.sent.map(JSON.parse).filter(m => m.type === 'audio_turn');
+        const end = frames.findIndex(m => m.phase === 'end');
+        if (channel !== window.__rtc.channel()) return {channelChanged: true};
+        if (end < 0) return false;
+        const [begin, ...chunks] = frames.slice(0, end);
+        const id = begin?.turn_id;
+        const entry = audioTurnOutbox.get(id);
+        const draft = typeof captureRecoveryStore === 'undefined' ? null
+            : captureRecoveryStore?.items().find(({record}) => record.ids.includes(id))?.record.effect;
+        return {
+            id, session: begin?.session_id, endSeq: frames[end].seq,
+            complete: begin?.phase === 'begin' && frames[end].turn_id === id && chunks.length > 0
+                && chunks.every(m => m.turn_id === id && m.phase === 'chunk' && m.pcm),
+            outboxSession: entry?.sessionId,
+            reason: draft?.reason, disposition: draft?.disposition,
+        };
+    }""", arg=wire).json_value()
+    turn = receipt.get("id")
+    assert isinstance(turn, str), receipt
+    assert turn, receipt
+    assert receipt.get("session") == receipt.get("outboxSession") == _SESSION, receipt
+    assert receipt["complete"], receipt
+    assert (receipt.get("endSeq") or 0) > 1, receipt
     app.page.evaluate("""() => {
         window.__reads = 0;
         window.__activeReads = 0;
@@ -54,10 +78,22 @@ def _told_unanswered(app: AppHarness) -> str:
             } finally { window.__activeReads--; }
         };
     }""")
-    app.receive({
+    accepted = wire.evaluate("""(channel, ack) => {
+        const id = ack.turn_id;
+        if (channel !== window.__rtc.channel() || audioTurnOutbox.get(id)?.ackChannel !== channel) {
+            return {channelChanged: true};
+        }
+        window.__rtc.deliver(ack);
+        const pending = pendingDurableAudioTurns.get(id);
+        return {
+            session: pending?.sessionId, queued: audioTurnOutbox.has(id),
+            transcribing: pending?.bubble?.isConnected && pending.bubble.dataset.voiceTranscribing === 'true',
+        };
+    }""", {
         "type": "audio_turn_ack", "turn_id": turn, "session_id": _SESSION,
         "status": "accepted", "acceptance": "durable_audio",
     })
+    assert accepted == {"session": _SESSION, "queued": False, "transcribing": True}, (receipt, accepted)
     app.let_the_tries_run_out()
     app.page.evaluate("""() => {
         window.__reads = 0;

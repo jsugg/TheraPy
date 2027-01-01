@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.utils.node_contract import check_node_tests
 from tests.utils.voice_stream_client import serve
 from therapy.memory import MemoryStore
 from therapy.server import app as app_module
@@ -29,15 +30,10 @@ def _node() -> str:
 
 
 def test_voice_stream_transport_in_node() -> None:
-    result = subprocess.run(
-        [_node(), "--test", str(RUNNER)],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
+    check_node_tests(
+        RUNNER, 33, cwd=ROOT,
+        required=("reply_playing provenance follows capture sample positions and extends through sealed release tail",),
     )
-    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_node_websocket_sends_exact_pcm_to_the_python_ingest(
