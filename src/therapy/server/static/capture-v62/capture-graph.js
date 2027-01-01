@@ -59,6 +59,7 @@ export class CaptureGraph {
   #source = null;
   #sources = new Map();
   #nextSource = 0;
+  #allowBackgroundCapture;
   #clockLease = null;
   #clockBounds = null;
   #hasClockBounds = false;
@@ -98,11 +99,13 @@ export class CaptureGraph {
     createContext = () => producer === "native-marked"
       ? new AudioContext({sampleRate: RENDER_RATE}) : new AudioContext(),
     workletSource = renderWorkletSource, coldMicrophone = null,
+    allowBackgroundCapture = () => false,
   }) {
     this.#onEffect = onEffect;
     this.#onInput = onInput;
     this.#onClose = onClose;
     this.#canRecover = canRecover;
+    this.#allowBackgroundCapture = typeof allowBackgroundCapture === "function" ? allowBackgroundCapture : () => false;
     this.#timers = timers;
     this.#createProcessor = createProcessor;
     this.#createGenerator = createGenerator;
@@ -212,7 +215,10 @@ export class CaptureGraph {
       this.#render.hidden = event => {
         // A graph closed earlier in this pagehide is still waiting for its worklet's reply.
         if (this.#closed) { if (event.type === "pagehide") this.#closeRenderContext(); }
-        else if (event.type === "pagehide" || document.visibilityState === "hidden") this.#suspendRender(event);
+        else if (event.type === "pagehide") this.#suspendRender(event);
+        else if (document.visibilityState === "hidden" && !this.#allowBackgroundCapture()) {
+          this.#suspendRender(event);
+        }
       };
       document.addEventListener("visibilitychange", this.#render.hidden);
       window.addEventListener("pagehide", this.#render.hidden);

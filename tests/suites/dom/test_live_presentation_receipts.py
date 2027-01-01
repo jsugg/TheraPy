@@ -101,7 +101,10 @@ def test_live_answer_receipt_requires_complete_audible_playout(app: AppHarness, 
         await new Promise(resolve => setTimeout(resolve, 0));
         return receipts;
     }""", case)
-    if case == "clean":
+    # Live voice replies intentionally keep playing audibly while the tab is hidden
+    # (background voice continuity), so `hidden` emits `audio_completed` as long as
+    # the downlink stayed unmuted, unpaused, uncovered by an actual lock, and complete.
+    if case in {"clean", "hidden"}:
         assert len(receipts) == 1
         assert receipts[0] == {
             "kind": "audio_completed", "session_id": "test-session", "answer_turn_id": 7,

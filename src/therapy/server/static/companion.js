@@ -157,8 +157,36 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     cancelLiveSpeaking,
     addPlayButton,
     playMessage,
+    primePlaybackAudio,
+    resumePlayback,
     stopPlayback,
     releasePlayback,
+    isPlayingArchived: () => Boolean(
+      state.playbackAudio && !state.playbackAudio.paused && !state.playbackAudio.ended && !state.playbackAudio.error
+    ),
+    isPlayingArchivedAudibly: (msgEl = null) => {
+      const audio = state.playbackAudio;
+      if (!audio || audio.paused || audio.ended || audio.error || audio.muted || audio.volume <= 0) {
+        return false;
+      }
+      if (msgEl?.dataset?.audioUrl) {
+        try {
+          const expected = new URL(msgEl.dataset.audioUrl, document.baseURI).href;
+          if (audio.currentSrc !== expected && audio.src !== expected) return false;
+        } catch {
+          return false;
+        }
+      }
+      return true;
+    },
+    currentPlaybackTurn: () => {
+      const msg = state.playbackSelection?.button?.closest?.(".msg");
+      if (!msg?.dataset?.turnId) return null;
+      return {
+        sessionId: state.playbackSelection.sessionId || msg.dataset.sessionId || null,
+        turnId: msg.dataset.turnId,
+      };
+    },
     // Until `started` settles, the live player's start is no reply: it must not stop the message
     // the same touch plays.
     liveRepliesRestarting(started) {
@@ -1605,11 +1633,16 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     const button = msgEl.querySelector("button.play-button");
     if (!button) return Promise.resolve(false);
     const audio = sharedPlaybackAudio();
-    if (!audio.paused && audio.src === new URL(button.dataset.audioUrl, document.baseURI).href) {
-      if (options.autoAdvanceEnabled !== undefined && state.playbackSelection) {
+    const resolvedUrl = new URL(button.dataset.audioUrl, document.baseURI).href;
+    if (state.playbackSelection?.url === resolvedUrl && !audio.paused && !audio.ended && !audio.error) {
+      if (options.autoAdvanceEnabled !== undefined) {
         state.playbackSelection.autoAdvanceEnabled = options.autoAdvanceEnabled !== false;
       }
-      return Promise.resolve(true);
+      if (state.playbackSelection.playPromise) return state.playbackSelection.playPromise;
+      if (!state.playbackSelection.awaitingLoad && !audio.muted && audio.volume > 0
+        && audio.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+        return Promise.resolve(true);
+      }
     }
     return playAudio(button.dataset.audioUrl, button, options);
   }
@@ -1637,6 +1670,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
 
   // Settles true once playback has started, false when it paused or failed instead.
   function playAudio(url, button, options = {}) {
+    if (window.TherapyAccountGate?.isHardLocked?.()) return Promise.resolve(false);
     state.pendingReboundEnd = null;
     const audio = sharedPlaybackAudio();
     const resolvedUrl = new URL(url, document.baseURI).href;
@@ -1693,6 +1727,9 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     const resumeAt = fromAutoAdvance ? 0 : Number(button.dataset.resumeAt);
     if (fromAutoAdvance) delete button.dataset.resumeAt;
     if (!resume) {
+      state.playbackPrimeToken = null;
+      delete audio.dataset.priming;
+      audio.muted = false;
       if (state.playbackSelection) state.playbackSelection.intendedToPlay = false;
       state.clearPendingSeekListeners?.();
       audio.pause();
@@ -1720,11 +1757,13 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
       scrollMessageIntoViewIfOffscreen(button.closest(".msg"));
     }
     // Where Luna stopped is kept until a play gets past it, not lost to one that never started.
-    return started.then(() => {
+    const settled = started.then(() => {
+      if (selection.playPromise === settled) selection.playPromise = null;
       if (state.playbackSelection !== selection) return false;
       if (!fromAutoAdvance && Number(button.dataset.resumeAt) === resumeAt) delete button.dataset.resumeAt;
-      return true;
+      return !audio.paused && !audio.ended && !audio.error && !audio.muted && audio.volume > 0;
     }, (error) => {
+      if (selection.playPromise === settled) selection.playPromise = null;
       console.debug("message audio did not start", error?.name, playbackDiagnostics(audio));
       if (state.playbackSelection === selection) {
         const abortedAfterPause = error?.name === "AbortError" && !selection.intendedToPlay;
@@ -1735,6 +1774,8 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
       }
       return false;
     });
+    selection.playPromise = settled;
+    return settled;
   }
 
   // Finds the immediately following `.msg` sibling in the same conversation container,
@@ -1992,9 +2033,13 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
       const nextId = event.detail?.sessionId;
       cancelQueuedPlayback({ sessionId: typeof nextId === "string" ? nextId : null });
     });
-    for (const event of ["therapy:session-new", "therapy:covered", "therapy:account-changed", "therapy:data-reset"]) {
+    for (const event of ["therapy:session-new", "therapy:account-changed", "therapy:data-reset"]) {
       document.addEventListener(event, releasePlayback);
     }
+    document.addEventListener("therapy:covered", (event) => {
+      if (event?.detail?.visualOnly === true) return;
+      releasePlayback();
+    });
     window.addEventListener("pagehide", releasePlayback);
     document.addEventListener("therapy:session-deleted", (event) => {
       const deletedId = event.detail?.sessionId;
@@ -2021,6 +2066,18 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     }
     audio.pause();
     setPlayButton(state.activePlayButton, false);
+  }
+
+  function resumePlayback() {
+    if (window.TherapyAccountGate?.isHardLocked?.()) return false;
+    const audio = state.playbackAudio;
+    const selection = state.playbackSelection;
+    if (!audio || !selection || !audio.paused || audio.ended || audio.error) return false;
+    if (selection.url !== audio.currentSrc || !selection.button?.isConnected) return false;
+    void playAudio(selection.url, selection.button, {
+      autoAdvanceEnabled: selection.autoAdvanceEnabled,
+    });
+    return true;
   }
 
   function resolveSeekSeconds(end, target, { clampBeforeEnd = false, wrapFromEnd = false } = {}) {
@@ -2178,10 +2235,19 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     if (selection?.url === audio.currentSrc && !selection.wasInaudible && wasIntended) {
       window.PresentationReceipts?.audioCompleted(selection.button.closest(".msg"), audio);
     }
+    const endedTurnId = selection?.button?.closest(".msg")?.dataset?.turnId ?? null;
+    const endedAudible = Boolean(selection?.url === audio.currentSrc && !selection.wasInaudible && wasIntended);
     setPlayButton(finishedButton, false);
     if (finishedButton && wasIntended && selection?.url === audio.currentSrc) {
       window.VoiceWave?.resetProgress?.(finishedButton);
     }
+    document.dispatchEvent(new CustomEvent("therapy:archived-playback-ended", {
+      detail: {
+        sessionId: selection?.sessionId ?? null,
+        turnId: endedTurnId,
+        audible: endedAudible,
+      },
+    }));
     if (!selection || !wasIntended || selection.url !== audio.currentSrc) return;
     const next = nextAutoAdvanceTarget(selection);
     if (next) void playAudio(next.url, next.button, { autoAdvance: true, scrollIntoView: previousWasVisible });
@@ -2204,13 +2270,39 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     });
   }
 
+  // Minimal valid 1-sample silent PCM WAV data URI for one-time user-gesture autoplay unlock.
+  const SILENT_PRIME_WAV = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+  let playbackAudioPrimed = false;
+
+  function primePlaybackAudio() {
+    if (playbackAudioPrimed || state.playbackSelection) return;
+    const audio = sharedPlaybackAudio();
+    if (!audio || audio.currentSrc || audio.src) {
+      playbackAudioPrimed = true;
+      return;
+    }
+    audio.dataset.priming = "true";
+    audio.muted = true;
+    audio.src = SILENT_PRIME_WAV;
+    try {
+      const played = audio.play();
+      if (played && typeof played.catch === "function") played.catch(() => {});
+      audio.pause();
+    } catch (_) { /* Autoplay policy or unsupported stub in test harness. */ }
+    audio.removeAttribute("src");
+    try { audio.load(); } catch (_) { /* stub audio element */ }
+    audio.muted = false;
+    delete audio.dataset.priming;
+    playbackAudioPrimed = true;
+  }
+
   function sharedPlaybackAudio() {
     if (state.playbackAudio) return state.playbackAudio;
     const audio = document.createElement("audio");
     audio.preload = "auto";
     audio.hidden = true;
     audio.addEventListener("ended", () => {
-      if (!audio.ended) return;
+      if (audio.dataset.priming === "true" || !audio.ended) return;
       const selection = state.playbackSelection;
       const wasIntended = selection?.intendedToPlay === true;
       const finishedButton = state.activePlayButton || selection?.button || null;
@@ -2230,12 +2322,14 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     };
     audio.addEventListener("volumechange", noteInaudible);
     audio.addEventListener("play", () => {
+      if (audio.dataset.priming === "true") return;
       if (state.playbackSelection?.url === audio.currentSrc) {
         state.playbackSelection.intendedToPlay = true;
       }
       noteInaudible();
     });
     audio.addEventListener("pause", () => {
+      if (audio.dataset.priming === "true") return;
       if (audio.paused && !audio.ended && state.playbackSelection?.url === audio.currentSrc) {
         state.playbackSelection.intendedToPlay = false;
       }
@@ -2244,6 +2338,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
       }
     });
     audio.addEventListener("error", () => {
+      if (audio.dataset.priming === "true") return;
       if (audio.error) {
         state.clearPendingSeekListeners?.();
         if (state.playbackSelection) {
@@ -2309,21 +2404,22 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
       }
     };
     audio.addEventListener("playing", () => {
-      if (state.liveRestart) return;
+      if (audio.dataset.priming === "true" || state.liveRestart) return;
       cancelIfAudibleDownlink();
       setPresence("speaking");
     });
     audio.addEventListener("play", () => {
-      if (state.liveRestart) return;
+      if (audio.dataset.priming === "true" || state.liveRestart) return;
       cancelIfAudibleDownlink();
       setPresence("speaking");
     });
     audio.addEventListener("volumechange", () => {
+      if (audio.dataset.priming === "true") return;
       if (!audio.paused && !audio.ended) cancelIfAudibleDownlink();
     });
-    audio.addEventListener("pause", () => setPresence(baseConnectedPresence()));
-    audio.addEventListener("ended", () => setPresence(baseConnectedPresence()));
-    audio.addEventListener("emptied", () => setPresence(baseConnectedPresence()));
+    audio.addEventListener("pause", () => { if (audio.dataset.priming !== "true") setPresence(baseConnectedPresence()); });
+    audio.addEventListener("ended", () => { if (audio.dataset.priming !== "true") setPresence(baseConnectedPresence()); });
+    audio.addEventListener("emptied", () => { if (audio.dataset.priming !== "true") setPresence(baseConnectedPresence()); });
   }
 
   function baseConnectedPresence() {

@@ -30,8 +30,14 @@ export function createMediaSession(options = {}) {
     }
   }
 
+  function setPlaybackState(playbackState) {
+    if (!mediaSession || owners.get(mediaSession) !== owner) return;
+    try { mediaSession.playbackState = playbackState; } catch {}
+  }
+
   function clear() {
     if (!mediaSession || owners.get(mediaSession) !== owner) return;
+    try { mediaSession.playbackState = "none"; } catch {}
     try { mediaSession.metadata = null; } catch {}
     for (const action of ACTIONS) {
       try { mediaSession.setActionHandler(action, null); } catch {}
@@ -39,7 +45,7 @@ export function createMediaSession(options = {}) {
     owners.delete(mediaSession);
   }
 
-  return Object.freeze({sync, clear});
+  return Object.freeze({sync, setPlaybackState, clear});
 }
 
 function resolveMediaSession(options) {

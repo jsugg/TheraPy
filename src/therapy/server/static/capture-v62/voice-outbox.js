@@ -71,6 +71,11 @@ export class VoiceOutbox {
       // Only once saved, or where nothing can be saved: the store pins only what it holds.
       const memory = ["never-opened", "lost"].includes(this.#store.storageState);
       for (const {record, durable, sending} of this.#store.items()) {
+        // Keep interrupted latched/segmented drafts and continuity-faulted recordings
+        // outside automatic delivery/discard so the owner explicitly reviews, sends, or discards them.
+        if (record.effect?.segmentFault || (!wasReleased(record) && (record.effect?.latched === true || record.effect?.segmentCount > 0))) {
+          continue;
+        }
         if (belongs(record)) kept.push({
           key: `record:${record.id}`, message: record,
           ready: !sending && (durable || memory) && (!wasReleased(record) || !this.#blocked(record.id, record)),
@@ -159,8 +164,11 @@ export class VoiceOutbox {
       this.#settled({id, session: destination, outcome: "gone"});
       return "done";
     }
-    const {turnId, session, pcm, persona, accountId, onset, captureMode} = intent;
-    const outcome = await this.#post({id: turnId, session, pcm, persona, accountId, onset, captureMode, signal});
+    const {turnId, session, pcm, persona, accountId, onset, captureMode, segmentCount} = intent;
+    const outcome = await this.#post({
+      id: turnId, session, pcm, persona, accountId, onset, captureMode, signal,
+      ...(segmentCount > 0 ? {segmentCount} : {}),
+    });
     if (!current()) return "later";
     if (outcome === "retry" || outcome === "refused") return outcome;
     this.#store.discard(id);

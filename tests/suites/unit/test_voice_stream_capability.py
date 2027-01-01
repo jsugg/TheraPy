@@ -11,7 +11,13 @@ from therapy.voice.protocol import session_state_message
 def test_every_session_state_names_the_transport(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(stream_ingest.ENABLED_ENV, raising=False)
     assert session_state_message("", False, [])["capabilities"] == [
-        "voice_stream_v2", "voice_stream_v2_meta", "voice_turn_upload_v1",
+        "voice_stream_v2",
+        "voice_stream_v2_meta",
+        "voice_turn_upload_v1",
+        "voice_segment_upload_v1",
     ]
     monkeypatch.setenv(stream_ingest.ENABLED_ENV, "0")
-    assert session_state_message("", False, [])["capabilities"] == ["voice_turn_upload_v1"]
+    assert session_state_message("", False, [])["capabilities"] == [
+        "voice_turn_upload_v1",
+        "voice_segment_upload_v1",
+    ]

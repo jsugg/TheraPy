@@ -66,16 +66,17 @@ def _send_an_unacknowledged_turn(app: AppHarness) -> str:
     )
 
 
-def _set_visibility(app: AppHarness, *, hidden: bool) -> None:
+def _set_visibility(app: AppHarness, *, hidden: bool, depart: bool = False) -> None:
     app.page.evaluate(
-        """(hidden) => {
+        """([hidden, depart]) => {
             Object.defineProperty(document, "hidden", {configurable: true, value: hidden});
             Object.defineProperty(document, "visibilityState", {
                 configurable: true, value: hidden ? "hidden" : "visible",
             });
             document.dispatchEvent(new Event("visibilitychange"));
+            if (hidden && depart) window.dispatchEvent(new Event("pagehide"));
         }""",
-        hidden,
+        [hidden, depart],
     )
 
 
@@ -90,7 +91,7 @@ def test_a_new_conversation_requested_on_return_is_not_preceded_by_a_resume(
     # The owner's hang-up stays in flight, as a busy server's does.
     app.hang("/api/voice/disconnect")
 
-    _set_visibility(app, hidden=True)
+    _set_visibility(app, hidden=True, depart=True)
     assert app.page.evaluate("() => hiddenPageDisconnect !== null"), (
         "backgrounding an unacknowledged turn did not start the bounded ACK wait"
     )
@@ -136,14 +137,15 @@ def test_switch_after_return_keeps_the_released_turn_channel_until_ack(
 ) -> None:
     turn_id = _send_an_unacknowledged_turn(app)
     session_id = app.page.evaluate("() => openSessionId")
-    _set_visibility(app, hidden=True)
+    app.page.evaluate("() => { window.__oldTrack = micTrack; }")
+    _set_visibility(app, hidden=True, depart=True)
     _set_visibility(app, hidden=False)
 
     # The HTTP hang-up succeeds before the released turn is admitted over SCTP.
     state = app.page.evaluate(
         """async () => {
             const oldChannel = window.__rtc.channel();
-            const oldTrack = micTrack;
+            const oldTrack = window.__oldTrack;
             const fetch = window.fetch;
             let hangUpAnswered = false;
             window.fetch = (input, options) => {

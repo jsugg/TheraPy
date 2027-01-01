@@ -64,6 +64,8 @@ class SessionTurnMessage(TypedDict):
 
 #: Released voice audio may come over POST /api/sessions/{id}/voice-turns/{turn_id}.
 VOICE_TURN_UPLOAD: Final = "voice_turn_upload_v1"
+#: Long latched recordings may stage segments and stitch via /voice-segments/.
+VOICE_SEGMENT_UPLOAD: Final = "voice_segment_upload_v1"
 
 
 class SessionStateMessage(TypedDict):
@@ -219,7 +221,7 @@ def session_state_message(
             _session_turn_message(turn) for turn in turns[-limit:] if turn.get("text")
         ],
         "voice_intakes": [dict(intake) for intake in voice_intakes[-limit:]],
-        "capabilities": [*stream_ingest.advertised(), VOICE_TURN_UPLOAD],
+        "capabilities": [*stream_ingest.advertised(), VOICE_TURN_UPLOAD, VOICE_SEGMENT_UPLOAD],
     }
     if owner_generation is not None:
         state["owner_generation"] = owner_generation

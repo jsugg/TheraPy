@@ -18,7 +18,7 @@ function validIntent(intent) {
     && typeof intent.session === "string" && Boolean(intent.session)
     && typeof intent.digest === "string" && intent.digest.length > 0
     && intent.rate === CAPTURE_RATE && intent.pcm instanceof Int16Array
-    && intent.pcm.length > 0 && intent.pcm.length <= MAX_SAMPLES;
+    && (intent.pcm.length > 0 || intent.segmentCount > 0) && intent.pcm.length <= MAX_SAMPLES;
 }
 
 function samePayload(a, b) {
@@ -249,8 +249,10 @@ export class OrderedDispatch {
       this.#slot = null;
       this.#expiredClosures.clear();
       for (const row of this.#rows.values()) {
-        // A post in flight is not waited on: the new channel carries the turn now.
-        const posting = this.#abortPost(row) && !row.failed;
+        // A post in flight or backed off is not waited on: the new peer retries it now.
+        const hadRetry = Boolean(row.postRetryTimer);
+        const posting = (this.#abortPost(row) || hadRetry) && !row.failed;
+        row.postRetries = 0;
         row.liveManual = false;
         if (row.streamLease) row.streamLease = null;
         if (!peer || row.session && peer.session !== row.session) this.#endStreamBarrier(row);
@@ -275,6 +277,7 @@ export class OrderedDispatch {
   canStream(id) {
     const row = this.#rows.get(id);
     return Boolean(this.#automatic && row && !row.streamActive && !row.streamExcluded
+      && !(row.intent?.segmentCount > 0)
       && this.#stream?.ready && this.#peer?.stored && this.#canStartPcm(row));
   }
 
@@ -342,7 +345,9 @@ export class OrderedDispatch {
 
   cancelProvisional(id) {
     const row = this.#rows.get(id);
-    if (row && !row.intent) this.#cancelStream(row);
+    if (!row || row.intent) return;
+    row.streamExcluded = true;
+    this.#cancelStream(row);
   }
 
   #beginStream(row, capture, live, stop, intent) {
@@ -425,6 +430,13 @@ export class OrderedDispatch {
     }
     if (this.#slot && (this.#slot.row !== row || this.#slot.phase !== "metadata")) return false;
     if (!this.#slot && !this.#open(row)) return false;
+    const segmented = pinned.segmentCount > 0;
+    if (segmented) {
+      row.streamExcluded = true;
+      if (row.streamActive) this.#cancelStream(row);
+      if (!this.#post) return false;
+      return this.#postPcm(this.#slot, pinned);
+    }
     let streamFirst = 0;
     if (row.streamActive && row.streamSpan) {
       if (source !== row.streamSpan.source || nativeRate !== row.streamSpan.rate || first < row.streamSpan.first) {
@@ -466,7 +478,7 @@ export class OrderedDispatch {
       }
       return true;
     }
-    if (this.#post && this.#peer.posts) return this.#postPcm(this.#slot, pinned);
+    if (this.#post && (this.#peer.posts || pinned.segmentCount > 0)) return this.#postPcm(this.#slot, pinned);
     if (!this.#startPcm(this.#slot, pinned)) return false;
     this.pump();
     return true;
@@ -483,7 +495,9 @@ export class OrderedDispatch {
     if (this.#peer) this.#peer = {...this.#peer, posts: false};
     this.#stream?.stop();
     for (const row of this.#rows.values()) {
-      if (row.posting && !row.failed && !row.attempts.size) row.replay = true;
+      if (row.posting && !row.failed && !row.attempts.size && !(row.intent?.segmentCount > 0)) {
+        row.replay = true;
+      }
     }
     this.pump();
   }
@@ -683,6 +697,7 @@ export class OrderedDispatch {
   }
 
   #settle(row, type = row.intent ? "accepted" : "omitted", reason, quiet = false) {
+    this.#abortPost(row);
     this.#cancelStream(row);
     if (type === "accepted") this.noteStored(row.session);
     row.streamBarrier = false;
@@ -723,6 +738,8 @@ export class OrderedDispatch {
       row.intent.manualOnly = true;
       row.replay = false;
       row.failed = true;
+      this.#abortPost(row);
+      if (this.#slot?.row === row && this.#slot.phase === "metadata") this.closeOpening(row.id);
     }
     for (const row of restoring ? attempted.filter(row => row.intent.manualOnly) : demoted) {
       row.failed = true;
@@ -798,6 +815,7 @@ export class OrderedDispatch {
     let posted;
     try {
       posted = Promise.resolve(this.#post({id, session, pcm, persona, accountId, signal: abort.signal,
+        ...(row.intent.segmentCount > 0 ? {segmentCount: row.intent.segmentCount} : {}),
         ...(row.onset ? {onset: row.onset} : {}), ...(captureMode ? {captureMode} : {})}));
     } catch {
       posted = Promise.resolve(false);
@@ -811,9 +829,26 @@ export class OrderedDispatch {
       if (accepted === true) {
         // Only a close after acceptance says the audio went over HTTP.
         row.posted = true;
+        row.postRetries = 0;
         this.#settle(row);
-      }
-      else {
+      } else if (row.intent?.segmentCount > 0) {
+        if (row.failed) {
+          this.closeOpening(id);
+        } else {
+          // Pace segmented finalize retries with bounded backoff so offline or
+          // transient HTTP errors never tight-loop fetches.
+          const retries = row.postRetries ?? 0;
+          const delayMs = Math.min(15_000, 1000 * (2 ** Math.min(retries, 4)));
+          row.postRetries = retries + 1;
+          clearTimeout(row.postRetryTimer);
+          row.postRetryTimer = setTimeout(() => {
+            row.postRetryTimer = null;
+            if (this.#rows.get(id) !== row || row.settled || row.failed || row.posting) return;
+            row.replay = true;
+            this.pump();
+          }, delayMs);
+        }
+      } else {
         if (row.failed) this.closeOpening(id);
         else if (!row.attempts.size) row.replay = true;
         this.pump();
@@ -842,6 +877,10 @@ export class OrderedDispatch {
 
   // True when a post was in flight; its answer is ignored from now on.
   #abortPost(row) {
+    if (row.postRetryTimer) {
+      clearTimeout(row.postRetryTimer);
+      row.postRetryTimer = null;
+    }
     if (!row.posting) return false;
     row.postAbort?.abort();
     row.postAbort = null;
@@ -873,7 +912,11 @@ export class OrderedDispatch {
           }
           return;
         }
-        if (replay === slot.row && replay.streamFallback) {
+        if (replay === slot.row && replay.intent?.segmentCount > 0 && this.#post) {
+          replay.streamFallback = false;
+          replay.streamLease = null;
+          this.#postPcm(slot, replay.intent);
+        } else if (replay === slot.row && replay.streamFallback) {
           if (this.#post && this.#peer.posts) {
             replay.streamFallback = false;
             replay.streamLease = null;
