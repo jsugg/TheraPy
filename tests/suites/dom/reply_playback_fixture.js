@@ -19,7 +19,7 @@
   };
   probe.speech = on => { speech.gain.value = on ? 0.4 : 0; };
 
-  const sinkModule = URL.createObjectURL(new Blob([`
+  const sinkProcessor = new Blob([`
     class ReplyOutput extends AudioWorkletProcessor {
       process(inputs, outputs) {
         const input = inputs[0]?.[0];
@@ -34,7 +34,8 @@
       }
     }
     registerProcessor("reply-output", ReplyOutput);
-  `], {type: "text/javascript"}));
+  `], {type: "text/javascript"});
+  const sinkModule = URL.createObjectURL(sinkProcessor);
   probe.ready = context.audioWorklet.addModule(sinkModule)
     .then(() => context.resume())
     .finally(() => URL.revokeObjectURL(sinkModule));
@@ -211,10 +212,10 @@
       old.fromFrame = frameNow();
       return;
     }
-    const source = element.srcObject
+    const source = element instanceof AudioBufferSourceNode ? element : element.srcObject
       ? context.createMediaStreamSource(element.captureStream())
       : context.createMediaElementSource(element);
-    const output = new AudioWorkletNode(context, "reply-output", {
+    const output = new AudioWorkletNode(source.context, "reply-output", {
       channelCount: 2, channelCountMode: "explicit", channelInterpretation: "discrete",
       outputChannelCount: [2],
     });
@@ -228,9 +229,31 @@
     if (observations.has(id)) bindObservation(record, observations.get(id));
     sinks.set(element, record);
     output.port.onmessage = ({data: {frame, samples, reference}}) => collect(record, frame, samples, reference);
-    source.connect(output).connect(context.destination);
+    source.connect(output).connect(source.context.destination);
   }
   probe.watch = watch;
+  probe.observeBufferedReply = () => {
+    const decodeAudioData = AudioContext.prototype.decodeAudioData;
+    const installed = new WeakSet();
+    AudioContext.prototype.decodeAudioData = async function (...args) {
+      if (!installed.has(this)) {
+        installed.add(this);
+        const url = URL.createObjectURL(sinkProcessor);
+        try { await this.audioWorklet.addModule(url); }
+        finally { URL.revokeObjectURL(url); }
+      }
+      return decodeAudioData.apply(this, args);
+    };
+    const start = AudioBufferSourceNode.prototype.start;
+    AudioBufferSourceNode.prototype.start = function (...args) {
+      if (installed.has(this.context) && this.buffer?.duration === 4) {
+        this.disconnect();
+        watch(this, 77);
+        probe.starts.push({id: 77, at: args[1] || 0});
+      }
+      return start.apply(this, args);
+    };
+  };
   probe.reset = id => {
     delete probe.peaks[id];
     if (id === 77) probe.sampleTrace = [];

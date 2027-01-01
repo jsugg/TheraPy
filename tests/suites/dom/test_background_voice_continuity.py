@@ -1024,12 +1024,23 @@ def test_android_release_and_immediate_hide_keep_one_audio_session(app: AppHarne
     assert app.page.evaluate("() => heldTrack.readyState") == "ended"
 
 
-def test_hidden_delayed_reply_is_heard_without_a_data_channel_landing(app: AppHarness) -> None:
+@pytest.mark.parametrize("android", [False, True])
+def test_hidden_delayed_reply_is_heard_without_a_data_channel_landing(app: AppHarness, android: bool) -> None:
     """An echoed text gets its saved voice exactly once if the peer stops delivering events."""
     app.page.add_init_script(path=str(Path(__file__).with_name("reply_playback_fixture.js")))
     app.reopen()
     session = _live_conversation(app)
     app.page.evaluate("() => __replyProbe.ready")
+    if android:
+        app.page.evaluate("""() => {
+            Object.defineProperty(navigator, "userAgent", {value: "Android Chrome/124.0"});
+            __replyProbe.observeBufferedReply();
+            const play = HTMLMediaElement.prototype.play;
+            HTMLMediaElement.prototype.play = function () {
+                if (document.hidden && this.src.includes("/turns/")) return new Promise(() => {});
+                return play.call(this);
+            };
+        }""")
     app.page.locator("#text-toggle").click()
     app.page.locator("#text").fill("Answer while I am away")
     app.page.locator("#send").click()
@@ -1118,3 +1129,63 @@ def test_delayed_hidden_reply_cannot_follow_the_owner_to_another_view(app: AppHa
     _set_hidden(app, True)
     app.page.wait_for_timeout(3000)
     assert plays == []
+
+
+@pytest.mark.parametrize("action", ["mute", "lock", "pause-and-resume", "lock-during-fetch"])
+def test_android_buffered_reply_obeys_playback_controls(app: AppHarness, action: str) -> None:
+    app.page.add_init_script(path=str(Path(__file__).with_name("reply_playback_fixture.js")))
+    app.reopen()
+    session = _live_conversation(app)
+    app.page.evaluate("""() => {
+        Object.defineProperty(navigator, "userAgent", {value: "Android Chrome/124.0"});
+        __replyProbe.observeBufferedReply();
+        window.ends = [];
+        document.addEventListener("therapy:archived-playback-ended", e => ends.push(e.detail));
+    }""")
+    app.page.locator("#text-toggle").click()
+    app.page.locator("#text").fill("Please reply")
+    app.page.locator("#send").click()
+    cid = next(m["client_turn_id"] for m in app.sent() if m.get("type") == "user_text")
+    app.page.route("**/turns/77/audio", lambda route: route.fulfill(content_type="audio/wav", body=reply_wav()))
+    if action == "lock-during-fetch":
+        app.page.evaluate("""() => {
+            const send = window.fetch;
+            window.fetch = async (...args) => {
+                const response = await send(...args);
+                if (String(args[0]).endsWith("/77/audio")) await new Promise(r => window.finishFetch = r);
+                return response;
+            };
+        }""")
+    _set_hidden(app, True)
+    app.receive({"type": "transcript", "session_id": session, "owner_generation": "gen-1", "role": "assistant",
+                 "id": 77, "has_audio": True, "reply_to_voice_turn_ids": [cid], "text": "Answer"})
+    if action == "lock-during-fetch":
+        app.page.wait_for_function("() => !!window.finishFetch", timeout=5000)
+        assert not app.page.evaluate("() => Companion.isPlayingArchivedAudibly()")
+    else:
+        app.page.wait_for_function("() => __replyProbe.decodeTrace.at(-1)?.[10] >= 400", timeout=5000)
+    if action == "mute":
+        app.page.evaluate("() => document.getElementById('speaker').click()")
+    elif action == "pause-and-resume":
+        app.page.evaluate("() => Companion.stopPlayback()")
+    else:
+        app.page.evaluate("""() => {
+            document.documentElement.classList.add("therapy-covered");
+            document.dispatchEvent(new CustomEvent("therapy:covered", {detail: {visualOnly: false}}));
+            window.finishFetch?.();
+        }""")
+    app.page.wait_for_timeout(200)
+    assert not app.page.evaluate("() => Companion.isPlayingArchived()")
+    stopped = app.page.evaluate("() => __replyProbe.decodeTrace.length")
+    app.page.wait_for_timeout(300)
+    assert app.page.evaluate("() => __replyProbe.decodeTrace.length") == stopped
+    assert app.page.evaluate("() => ends") == []
+    if action == "lock-during-fetch":
+        assert app.page.evaluate("() => __replyProbe.starts") == []
+    if action == "pause-and-resume":
+        assert app.page.evaluate("() => Companion.resumePlayback()")
+        app.page.wait_for_function("() => ends.length === 1", timeout=6000)
+        assert app.page.evaluate("() => ends[0].audible")
+        starts = app.page.evaluate("() => __replyProbe.starts")
+        assert len(starts) == 2
+        assert 0.39 <= starts[1]["at"] < 1
