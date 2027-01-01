@@ -1324,12 +1324,14 @@ def test_a_model_takes_its_name_only_whole(tmp_path: Path) -> None:
     ("capture-v62/app.js", "account voice layout menu durability"),
     ("capture-v62/capture-core.js", "durability"),
     ("capture-v62/capture-graph.js", "durability"),
-    ("capture-v62/capture-runtime.js", "durability"),
+    ("capture-v62/capture-runtime.js", "durability reload"),
     ("capture-v62/capture-session.js", "durability"),
     ("capture-v62/frame-clock.js", "durability"),
     ("capture-v62/mic-capture-worker.js", "durability"),
     ("capture-v62/native-frame-marker.js", "durability"),
-    ("capture-v62/recovery-store.js", "durability"),
+    ("capture-v62/ordered-dispatch.js", "reload"),
+    ("capture-v62/recovery-store.js", "durability reload"),
+    ("capture-v62/voice-outbox.js", "reload"),
     ("capture-v62/turn-ledger.js", "durability"),
     ("index.html", "account voice layout menu"),
     ("ui/tokens.css", "layout menu"),
@@ -1359,6 +1361,16 @@ def test_changed_paths_only_prioritize_the_browser_plan(tmp_path: Path) -> None:
         "src/therapy/server/static/app.js": "account voice layout menu",
         "src/therapy/server/static/capture-v62/app.js": "account voice layout menu durability",
         "tests/suites/dom/test_capture_v62_a_hold_the_page_unloads_during_is_kept.py": "durability",
+        "tests/suites/dom/test_capture_pagehide.py": "durability",
+        "tests/suites/dom/test_capture_startup.py": "durability",
+        "other/test_capture_startup.py": "",
+        "tests/suites/dom/test_voice_mode_handoff.py": "durability",
+        "other/test_voice_mode_handoff.py": "",
+        "tests/suites/dom/test_capture_v62_runtime.py": "reload",
+        "tests/suites/dom/test_voice_reopen_order.py": "reload",
+        "other/test_voice_reopen_order.py": "",
+        "other/ordered-dispatch.js": "",
+        "other/voice-outbox.js": "",
         "tests/suites/dom/test_capture_clock_checkpoint_refresh.py": "durability",
         "tests/suites/dom/capture_clock_checkpoint_refresh.mjs": "durability",
         "tests/suites/dom/ramp_microphone.py": "durability",
@@ -1442,7 +1454,17 @@ def test_dom_priorities_preserve_the_balanced_plan(tmp_path: Path) -> None:
     assert (REPO_ROOT / menu_file).read_text().splitlines() == menu
     targets.extend(ci_shard_tests.manifest_files([*selectors, watchdog, *menu, *sorted(layout | registration)]))
     unload = "tests/suites/dom/test_capture_v62_a_hold_the_page_unloads_during_is_kept.py"
-    targets.append(unload)
+    runtime = "tests/suites/dom/test_capture_v62_runtime.py"
+    pagehide = "tests/suites/dom/test_capture_pagehide.py"
+    startup = "tests/suites/dom/test_capture_startup.py"
+    cold = "tests/suites/dom/test_a_held_turn_before_the_mic_is_ready_is_not_lost.py"
+    handoff = "tests/suites/dom/test_voice_mode_handoff.py"
+    reopen = "tests/suites/dom/test_voice_reopen_order.py"
+    targets.extend([unload, runtime, pagehide, startup, cold, handoff, reopen])
+    reload_cases = {
+        f"{runtime}::test_a_released_turn_waiting_behind_an_unacknowledged_turn_survives_reload[{checkpoint}]"
+        for checkpoint in ("released", "held", "absent")
+    } | {f"{runtime}::test_a_released_recording_past_the_replay_window_stays_available_after_another_reload"}
     durability = {
         f"{unload}::test_a_hold_the_page_unloads_during_leaves_a_durable_draft[{ms}]"
         for ms in (300, 2500)
@@ -1451,10 +1473,27 @@ def test_dom_priorities_preserve_the_balanced_plan(tmp_path: Path) -> None:
         for order in ("after-ack", "before-ack")
     }
     nodes = ci_shard_tests.collect_nodeids(targets)
+    assert not any("capture_cold_worklet_page_stall.mjs" in node for node in nodes)
+    durability.add(f"{cold}::test_cold_worklet_clock_sampling")
+    handoff_cases = {node for node in nodes if node.partition("::")[0] == handoff}
+    assert handoff_cases
+    reopen_cases = {node for node in nodes if node.partition("::")[0] == reopen}
+    assert len(reopen_cases) == 4
+    durability.update(handoff_cases)
+    reload_cases.update(handoff_cases)
+    reload_cases.update(reopen_cases)
+    reload_cases.update(
+        f"{runtime}::test_released_draft_waits_for_the_prior_live_upload[{settle}]"
+        for settle in ("ack", "expire", "pass")
+    )
+    for module in (pagehide, startup):
+        cases = {node for node in nodes if node.partition("::")[0] == module}
+        assert cases
+        durability.update(cases)
     voice_nodes = {n for n in nodes if n in selectors or n.partition("::")[0] == selectors[-1]}
     assert set(selectors[:2]) < voice_nodes
     shards, _, _ = ci_shard_tests.build_shard_plan(nodes, 3)
-    groups = ("account", "registration", "voice", "watchdog", "layout", "menu", "durability")
+    groups = ("account", "registration", "voice", "watchdog", "layout", "menu", "durability", "reload")
     for active in ("", *groups, " ".join(groups)):
         with patch.dict(os.environ, CI_DOM_PRIORITIES=active), patch.object(
             ci_shard_tests, "collect_nodeids", return_value=nodes,
@@ -1490,6 +1529,8 @@ def test_dom_priorities_preserve_the_balanced_plan(tmp_path: Path) -> None:
             expected.update(menu)
         if "durability" in active:
             expected.update(durability)
+        if "reload" in active:
+            expected.update(reload_cases)
         assert sorted(priorities) == sorted(expected)
 
 
@@ -1722,6 +1763,29 @@ def test_a_void_test_runs_once_more_by_itself(
     assert outcome["node_outcomes"][nodeids[0]]["outcome"] == ("passed" if passed else "failed")
 
 
+@pytest.mark.parametrize("outcome", ["skipped", "xfailed", None], ids=["skip", "xfail", "missing"])
+def test_every_void_needs_a_passing_retry(tmp_path: Path, outcome: str | None, monkeypatch: pytest.MonkeyPatch) -> None:
+    report = tmp_path / "shard-report-1.json"
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    original = json.dumps({
+        "shard_index": 1, "shard_count": 1, "sound_tests": 40, "void": 2, "exitstatus": 98,
+        "voided": {node: {"evidence": {"lostMs": 60}} for node in ("a", "b")},
+        "node_outcomes": {node: {"outcome": "failed"} for node in ("a", "b")},
+    })
+    report.write_text(original, encoding="utf-8")
+    retry = {"a": {"outcome": "passed"}}
+    if outcome is not None:
+        retry["b"] = {"outcome": outcome}
+    (tmp_path / "voided-report.json").write_text(json.dumps({"node_outcomes": retry}), encoding="utf-8")
+    with patch.object(subprocess, "run") as run:
+        run.return_value.returncode = 0
+        assert ci_shard_tests.rerun_voided_tests(["pytest"], report) == 98
+    run.assert_called_once()
+    assert report.read_text(encoding="utf-8") == original
+    assert "Each passed" not in summary.read_text(encoding="utf-8")
+
+
 def test_a_browser_shard_reports_its_whole_manifest_and_keeps_other_timings(tmp_path: Path) -> None:
     sample = tmp_path / "test_browser.py"
     sample.write_text(
@@ -1777,20 +1841,117 @@ def test_a_browser_shard_reports_its_whole_manifest_and_keeps_other_timings(tmp_
         aggregate()
 
 
-def test_pre_push_dispatch_runs_only_the_held_reconnect_case() -> None:
+def test_outbox_requires_the_order_and_blocked_draft_regressions() -> None:
+    from tests.suites.unit import test_voice_outbox as outbox
+
+    cases = [
+        "one conversation's kept recordings are posted in the order they were spoken, one after another",
+        "an unreleased partial draft is still discarded when a prior live upload blocks its conversation",
+        *(f"other {i}" for i in range(8)),
+    ]
+    lines = [f"ok {i} - {case}\n" for i, case in enumerate(cases, 1)]
+    report = "".join(lines) + "# pass 10\n# skipped 0\n# todo 0\n"
+    with patch.object(subprocess, "run") as run:
+        run.return_value.returncode = 0
+        run.return_value.stderr = ""
+        run.return_value.stdout = report
+        outbox.test_the_voice_outbox_delivers_what_the_page_kept()
+        for invalid in (
+            report.replace(cases[0], "replacement"),
+            report.replace(cases[1], "replacement"),
+            report.replace(lines[-1], "").replace("# pass 10", "# pass 9"),
+            report.replace("# skipped 0", "# skipped 1"),
+            report.replace("# todo 0", "# todo 1"),
+        ):
+            run.return_value.stdout = invalid
+            with pytest.raises(AssertionError):
+                outbox.test_the_voice_outbox_delivers_what_the_page_kept()
+
+
+def test_pre_push_requires_each_named_voice_regression() -> None:
     cases = (
         "a manual hold replayed on a replacement peer while still held stays live",
         "rejected/incomplete on an awaiting-empty POST closure releases the slot for the next turn",
         "same-lease retry after incomplete PCM and 503 fallback recovers both turns byte-exact",
+        "a released draft waits for the same conversation's streaming receipt",
+        "a cold native hold recovers a leading 200 ms sourceGap that arrived before native-first-pcm",
+        "repeated synchronous send exceptions on turn_begin exhaust reconnect backoff instead of storming",
+        "resuming without progress after pcm exhausts the retry budget",
+        "resuming without progress after turn_end exhausts the retry budget",
+        "resuming without progress after disconnect exhausts the retry budget",
     )
     runner = REPO_ROOT / "tests/suites/unit/test_ordered_dispatch_http.py"
     with patch.object(subprocess, "run") as run:
         run.return_value.returncode = 0
-        run.return_value.stdout = "".join(f"ok {i} - {case}\n" for i, case in enumerate(cases, 1))
+        passed = [f"ok {i} - {case}\n" for i, case in enumerate(cases, 1)]
+        run.return_value.stdout = "".join(passed)
         runpy.run_path(str(runner), run_name="__main__")
-    run.assert_called_once()
-    pattern = "|".join(re.escape(case) for case in cases)
-    assert f"--test-name-pattern=^({pattern})$" in run.call_args.args[0]
+        run.assert_called_once()
+        command = run.call_args.args[0]
+        pattern = "|".join(re.escape(case) for case in cases)
+        assert f"--test-name-pattern=^({pattern})$" in command
+        assert sorted(Path(arg).name for arg in command if arg.endswith(".mjs")) == [
+            "capture_native_cold_opening.mjs", "ordered-dispatch.test.mjs", "voice-stream-transport.test.mjs",
+        ]
+        for line in passed:
+            run.return_value.stdout = "".join(passed).replace(line, line.rstrip() + " # SKIP\n")
+            with pytest.raises(AssertionError):
+                runpy.run_path(str(runner), run_name="__main__")
+        run.return_value.stdout = "".join(passed[:4])
+        runpy.run_path(str(runner))["test_ordered_dispatch_preserves_capture_mode_on_voice_upload"]()
+        assert not any(arg.startswith("--test-name-pattern") for arg in run.call_args.args[0])
+
+
+def test_native_cutoff_smoke_requires_each_named_case_and_keeps_the_full_sweep() -> None:
+    from tests.suites.dom import test_capture_native_source_marker as marker
+
+    cases = [
+        "a relay bounds in-flight samples against rendered progress and paces stale expiry one block at a time",
+        "F19-1 S7 16000 Hz next auto excludes a cancelled hold with renderer lag",
+        "F19-1 S7 16000 Hz next hold excludes a cancelled hold with renderer lag",
+        "F19-1 S7 44100 Hz next auto excludes a cancelled hold with renderer lag",
+        "F19-1 S7 44100 Hz next hold excludes a cancelled hold with renderer lag",
+        "stopping a backpressured relay cancels its wait slot cleanly",
+        "the native graph renders the relayed microphone, not the raw clone",
+        "two released native turns at page cutoff: cutoff first",
+        "two released native turns at page cutoff: EOF first",
+        "two released native turns at page cutoff: A sealed before EOF",
+        "two released native turns at page cutoff: unexpected EOF",
+        "two released native turns at page cutoff: unresponsive page",
+    ]
+    passed = [f"ok {i} - {case}\n" for i, case in enumerate(cases, 1)]
+    with patch.object(subprocess, "run") as run:
+        run.return_value.returncode = 0
+        run.return_value.stdout = "".join(passed)
+        marker.test_native_cutoff_smoke()
+        command = run.call_args.args[0]
+        assert f"--test-name-pattern=^({'|'.join(cases)})$" in command
+        assert "--test-concurrency=1" in command
+        assert Path(command[-2]).name == "capture_native_cancel_raw.mjs"
+        assert Path(command[-1]).name == "capture_native_source_marker.mjs"
+        graph = [
+            "native press waits for a producer marker and excludes the earlier observed frame",
+            "native end retains its drain until the turn proof or backstop",
+            "a queued native opening still pairs with its delivery mark after close",
+            "a queued native opening still pairs with its delivery mark after release-source",
+        ]
+        run.return_value.stdout = "".join(f"ok {i} - {case}\n" for i, case in enumerate(graph, 1))
+        with pytest.raises(AssertionError):
+            runpy.run_path(marker.__file__, run_name="__main__")
+        assert run.call_args.args[0] == command
+
+        run.return_value.stdout = "".join(passed[6:])
+        with pytest.raises(AssertionError):
+            marker.test_native_cutoff_smoke()
+        for line in passed:
+            run.return_value.stdout = "".join(passed).replace(line, line.rstrip() + " # SKIP\n")
+            with pytest.raises(AssertionError):
+                marker.test_native_cutoff_smoke()
+        run.return_value.stdout = "ok 1 - capture_native_source_marker.mjs\n# pass 1\n"
+        with pytest.raises(AssertionError):
+            marker.test_native_cutoff_smoke()
+        marker.test_native_source_marker()
+        assert not any(arg.startswith("--test-name-pattern") for arg in run.call_args.args[0])
 
 
 def test_smart_turn_smoke_requires_one_named_case_and_keeps_the_full_sweep() -> None:
@@ -1809,6 +1970,28 @@ def test_smart_turn_smoke_requires_one_named_case_and_keeps_the_full_sweep() -> 
         assert not any(arg.startswith("--test-name-pattern") for arg in run.call_args.args[0])
 
 
+@pytest.mark.parametrize("mode", ["skip", "xfail", "filter", "collect"])
+def test_smoke_rejects_an_incomplete_run(tmp_path: Path, mode: str) -> None:
+    sample = tmp_path / "test_sample.py"
+    sample.write_text(
+        "import pytest\n"
+        "def test_first(): pass\n"
+        "def test_second():\n"
+        f"    if {mode!r} == 'skip': pytest.skip('missing dependency')\n"
+        f"    if {mode!r} == 'xfail': pytest.xfail('known issue')\n",
+        encoding="utf-8",
+    )
+    options = {"filter": ["-k", "first"], "collect": ["--collect-only"]}.get(mode, [])
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "tests.utils.smoke_plugin",
+         *options, str(sample)],
+        cwd=tmp_path, capture_output=True, text=True, check=False,
+        env={**os.environ, "PYTHONPATH": str(REPO_ROOT), "PYTEST_ADDOPTS": "", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Incomplete smoke run" in result.stderr
+
+
 def test_early_contracts_run_before_the_shard_plans() -> None:
     steps = _ci_steps("static")
     check = _named_step("static", "Run smoke tests")
@@ -1818,8 +2001,11 @@ def test_early_contracts_run_before_the_shard_plans() -> None:
     makefile = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
     recipe = makefile.split("\ntest-smoke:", 1)[1].split("\n\n", 1)[0].split("\n", 1)[1]
     assert recipe.replace("\\\n", " ").split() == [
-        "$(PY)", "-m", "pytest", "-q", "-p", "no:cacheprovider",
+        "$(PY)", "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "tests.utils.smoke_plugin",
         "tests/suites/dom/test_capture_native_source_marker.py::test_native_marker_graph",
+        "tests/suites/dom/test_capture_native_source_marker.py::test_native_cutoff_smoke",
+        "tests/suites/dom/test_a_held_turn_before_the_mic_is_ready_is_not_lost.py::test_cold_worklet_clock_sampling",
+        "tests/suites/unit/test_capture_navigation_anchor.py::test_native_reader_copy_to_anchor_matches_only_read_source",
         "tests/suites/dom/test_capture_clock_checkpoint_refresh.py::"
         "test_clock_proof_refreshes_unsafe_first_checkpoint_and_guards_edges",
         "tests/suites/unit/test_ordered_dispatch_http.py::test_ordered_dispatch_preserves_capture_mode_on_voice_upload",

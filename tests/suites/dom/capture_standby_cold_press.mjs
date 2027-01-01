@@ -13,6 +13,8 @@ const blocks = [
   source.match(/^function abandonHeldPress\([^]*?^\}/m),
   source.match(/^function endHeldPress\([^]*?^\}/m),
   source.match(/^function captureIsQuiet\([^]*?^\}/m),
+  source.match(/^function captureEngineStopped\([^]*?^\}/m),
+  source.match(/^function replaceStoppedCaptureEngine\([^]*?^\}/m),
   source.match(/^function prepareStandbyWhenQuiet\([^]*?^\}/m),
   source.match(/^function prepareStandbyCaptureGraph\([^]*?^\}/m),
 ];
