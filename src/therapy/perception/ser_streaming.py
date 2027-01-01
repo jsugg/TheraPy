@@ -686,6 +686,9 @@ def load_ser_analyzers(
 ) -> tuple[StreamModel | None, BatchModel | None, Callable[[], None]]:
     """Load SER's streaming or batch analyzer with warm-up and v3 schema support."""
     from therapy.observability.inference_loads import install_inference_session_observer
+    from therapy.perception.ser_adapter import (
+        _FAST_MODEL_SHA256,  # pyright: ignore[reportPrivateUsage]
+    )
 
     # The observer imports ORT first, so apply SER's first-import policy here.
     os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")
@@ -702,10 +705,13 @@ def load_ser_analyzers(
         "max_threads": options.get("max_threads", 2),
         "isolation": "inline",
     }
+    batch_sha = options.get("expected_sha256")
+    stream_sha = os.environ.get("THERAPY_SER_MODEL_SHA256") or options.get("stream_expected_sha256")
+    medium_sha = stream_sha or (None if batch_sha == _FAST_MODEL_SHA256 else batch_sha)
     batch_args = {
         "profile": batch_profile,
         "model_path": model_path,
-        "expected_sha256": options.get("expected_sha256"),
+        "expected_sha256": batch_sha,
     }
     has_batch = getattr(api, "UtteranceAnalyzer", None) is not None
     stream_configured = _stream_onnx_env_configured()
@@ -736,23 +742,23 @@ def load_ser_analyzers(
         stream_args = {
             "profile": "medium",
             "model_path": model_path,
-            "expected_sha256": os.environ.get("THERAPY_SER_MODEL_SHA256")
-            or options.get("stream_expected_sha256"),
+            "expected_sha256": stream_sha,
         }
         stream_cfg = config(**_stream_config_kwargs(config, common, options, limit=limit))
         try:
             analyzer = stream.load(**stream_args, config=stream_cfg)
         except Exception as exc:
+            non_streaming = _is_non_streaming_artifact_error(api, exc)
             allow_fallback = (
                 not stream_configured
                 and has_batch
-                and (
-                    _is_non_streaming_artifact_error(api, exc)
-                    or (not profile_configured and _is_profile_mismatch_error(api, exc))
-                )
+                and (non_streaming or (not profile_configured and _is_profile_mismatch_error(api, exc)))
             )
             if not allow_fallback:
                 raise
+            # The probe verified a medium artifact. SER checks the digest before the profile.
+            if non_streaming and not profile_configured and batch_sha == _FAST_MODEL_SHA256:
+                batch_args["expected_sha256"] = medium_sha
         else:
             try:
                 warm_up_stream_model(
@@ -764,10 +770,18 @@ def load_ser_analyzers(
                 analyzer.close()
                 raise
             return analyzer, None, analyzer.close
-    batch = api.UtteranceAnalyzer.load(
-        **batch_args,
-        config=api.AnalysisConfig(**_analysis_config_kwargs(api.AnalysisConfig, common, options)),
-    )
+    analysis_cfg = api.AnalysisConfig(**_analysis_config_kwargs(api.AnalysisConfig, common, options))
+    try:
+        batch = api.UtteranceAnalyzer.load(**batch_args, config=analysis_cfg)
+    except Exception as exc:
+        if (
+            profile_configured or batch_profile == "medium" or model_path is None
+            or not _is_profile_mismatch_error(api, exc)
+        ):
+            raise
+        batch = api.UtteranceAnalyzer.load(
+            profile="medium", model_path=model_path, expected_sha256=medium_sha, config=analysis_cfg
+        )
     return None, batch, batch.close
 
 

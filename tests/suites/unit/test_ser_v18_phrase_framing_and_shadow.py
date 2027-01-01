@@ -630,6 +630,80 @@ def test_parakeet_fallback_preserves_phrase_config(
     assert config["worker_start_timeout_s"] == 41
 
 
+class ModelProfileMismatch(_ModelLoadError):
+    pass
+
+
+@pytest.mark.parametrize("pin", ["environment", "options", "stream", "default"])
+def test_implicit_fast_retries_parakeet_with_medium_pin(
+    parakeet_api: types.SimpleNamespace, monkeypatch: pytest.MonkeyPatch, pin: str
+) -> None:
+    monkeypatch.delenv("THERAPY_SER_MODEL_SHA256", raising=False)
+    fast_sha = ser_adapter._FAST_MODEL_SHA256  # pyright: ignore[reportPrivateUsage]
+    expected = None if pin == "default" else "a" * 64
+    options = {
+        "profile": "fast",
+        "profile_configured": False,
+        "model_path": "parakeet.ser",
+        "expected_sha256": expected if pin in ("environment", "options") else fast_sha,
+        "stream_frame_mode": "phrase",
+    }
+    if pin == "environment":
+        monkeypatch.setenv("THERAPY_SER_MODEL_SHA256", "a" * 64)
+    if pin == "stream":
+        options["stream_expected_sha256"] = expected
+
+    def load(*, profile: str, expected_sha256: str | None, **kwargs: Any) -> Mock:
+        if expected_sha256 == fast_sha:
+            raise _ModelLoadError("The model digest does not match.")
+        if profile == "fast":
+            raise ModelProfileMismatch()
+        assert expected_sha256 == expected
+        assert kwargs["config"]["frame_mode"] == "phrase"
+        return Mock(spec=["analyze", "close"])
+
+    batch_load = parakeet_api.UtteranceAnalyzer.load
+    batch_load.side_effect = load
+    stream, batch, close = ser_streaming.load_ser_analyzers(options)
+    assert stream is None
+    assert batch is not None
+    close()
+    assert [call.kwargs["profile"] for call in batch_load.call_args_list] == ["fast", "medium"]
+
+
+def test_implicit_fast_artifact_keeps_default_pin(
+    parakeet_api: types.SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("THERAPY_SER_MODEL_SHA256", raising=False)
+    parakeet_api.StreamingAnalyzer.load.side_effect = ModelProfileMismatch()
+    fast_sha = ser_adapter._FAST_MODEL_SHA256  # pyright: ignore[reportPrivateUsage]
+    _, batch, close = ser_streaming.load_ser_analyzers(
+        {
+            "profile": "fast",
+            "profile_configured": False,
+            "model_path": "fast.ser",
+            "expected_sha256": fast_sha,
+        }
+    )
+    assert batch is not None
+    close()
+    batch_load = parakeet_api.UtteranceAnalyzer.load
+    batch_load.assert_called_once()
+    assert batch_load.call_args.kwargs["profile"] == "fast"
+    assert batch_load.call_args.kwargs["expected_sha256"] == fast_sha
+
+
+def test_explicit_fast_rejects_parakeet(parakeet_api: types.SimpleNamespace) -> None:
+    batch_load = parakeet_api.UtteranceAnalyzer.load
+    batch_load.side_effect = ModelProfileMismatch()
+    with pytest.raises(ModelProfileMismatch):
+        ser_streaming.load_ser_analyzers(
+            {"profile": "fast", "profile_configured": True, "model_path": "parakeet.ser"}
+        )
+    batch_load.assert_called_once()
+    assert batch_load.call_args.kwargs["profile"] == "fast"
+
+
 def test_window_skips_streaming(
     parakeet_api: types.SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -666,8 +740,9 @@ def test_legacy_batch_rejects_explicit_phrase_mode(
     parakeet_api.UtteranceAnalyzer.load.assert_not_called()
 
 
+@pytest.mark.parametrize("mode", ["phrase", "window", "hop"])
 def test_shadow_mixed_analyzers(
-    tmp_path: Path, parakeet_api: types.SimpleNamespace
+    tmp_path: Path, parakeet_api: types.SimpleNamespace, mode: Literal["phrase", "window", "hop"]
 ) -> None:
     pcm = np.tile(np.array([-32768, 0, 16384, 32767], dtype=np.int16), 4000)
     wav = tmp_path / "turn.wav"
@@ -678,12 +753,16 @@ def test_shadow_mixed_analyzers(
     stream_load.side_effect = [baseline, stream_load.side_effect]
     candidate = Mock(spec=["analyze", "close"])
     candidate.analyze.return_value = ser_record(top_label="happy")
+    stream_mode = "phrase" if mode == "phrase" else "hop"
+    batch_mode = "phrase" if mode == "phrase" else "window"
 
     def load(**kwargs: Any) -> object:
+        if kwargs["model_path"] == "stream.ser":
+            raise _ModelLoadError("UtteranceAnalyzer cannot load a streaming artifact")
         assert os.environ["SER_MEDIUM_ONNX_PATH"] == "dyn.onnx"
         assert kwargs["expected_sha256"] == "b" * 64
         config = kwargs["config"]
-        assert {key: config[key] for key in _PHRASE} == _PHRASE
+        assert {key: config[key] for key in _PHRASE} == {**_PHRASE, "frame_mode": batch_mode}
         assert config["schema_version"] == "ser.utterance/v3"
         assert config["isolation"] == "inline"
         return candidate
@@ -695,15 +774,23 @@ def test_shadow_mixed_analyzers(
         candidate_model=Path("parakeet.ser"),
         candidate_onnx_path=Path("dyn.onnx"),
         candidate_sha256="b" * 64,
+        stream_config=ShadowStreamConfig(frame_mode=mode),
     )
     assert os.environ["SER_MEDIUM_ONNX_PATH"] == "original.onnx"
+    assert [call.kwargs["config"].frame_mode for call in stream_load.call_args_list] == [
+        stream_mode,
+        stream_mode,
+    ]
+    assert cast(dict[str, object], report["stream_config"])["frame_mode"] == mode
     assert report["baseline_analyzer_kind"] == "streaming"
     assert report["candidate_analyzer_kind"] == "utterance"
+    assert report["baseline_effective_frame_mode"] == stream_mode
+    assert report["candidate_effective_frame_mode"] == batch_mode
     assert cast(dict[str, object], report["agreement"])["both_ok_turns"] == 2
     assert cast(dict[str, object], report["candidate"])["label_counts"] == {"happy": 2}
     rendered = format_shadow_report(report)
-    assert "streaming" in rendered
-    assert "utterance" in rendered
+    assert f"`stream.ser` (streaming, frame_mode={stream_mode})" in rendered
+    assert f"`parakeet.ser` (utterance, frame_mode={batch_mode})" in rendered
     assert baseline.closed
     assert len(baseline.sessions) == 2
     candidate.close.assert_called_once()
@@ -714,6 +801,44 @@ def test_shadow_mixed_analyzers(
         np.testing.assert_array_equal(
             call.args[0], pcm.astype(np.float32) / np.float32(32768)
         )
+
+
+@pytest.mark.parametrize(
+    ("side", "status"), [("baseline", "low_confidence"), ("candidate", "unusable")]
+)
+def test_shadow_excludes_raw_ok_rejected_by_core(tmp_path: Path, side: str, status: str) -> None:
+    wav = tmp_path / "turn.wav"
+    _write_wav(wav, np.ones(16_000, dtype=np.int16))
+    record: dict[str, Any] = ser_record(confidence=0.45)
+    record.update(
+        schema_version="ser.utterance/v3",
+        confidence_floor=None,
+        uncertainty={"entropy": 1.1, "normalized_entropy": 0.5, "top2_margin": 0.25},
+    )
+    record["frames"][0]["dimensions"] = None
+    if status == "unusable":
+        record["model_sha256"] = "invalid"
+    rejected = _RecordingAnalyzer(None, Mock(return_value=record))
+    accepted = _RecordingAnalyzer(None, Mock(return_value=ser_record()))
+    report = compare_models_on_audio(
+        [ShadowTurnInput(1, "s", "en", wav)],
+        baseline_analyzer=rejected if side == "baseline" else accepted,
+        candidate_analyzer=rejected if side == "candidate" else accepted,
+        baseline_label="baseline",
+        candidate_label="candidate",
+    )
+    summary = cast(dict[str, object], report[side])
+    assert summary["ok_turns"] == 0
+    assert summary["status_counts"] == {status: 1}
+    assert summary["raw_status_counts"] == {"ok": 1}
+    assert summary["label_counts"] == {}
+    assert summary["steady_bucket_counts"] == {}
+    assert summary["sad_fear_rate"] == 0.0
+    assert report["agreement"] == {
+        "both_ok_turns": 0,
+        "raw_label_rate": 0.0,
+        "steady_bucket_rate": 0.0,
+    }
 
 
 @pytest.mark.parametrize("mode", ["window", "phrase"])
@@ -739,9 +864,7 @@ def test_shadow_restores_unset_path_on_load_failure(
             stream_config=ShadowStreamConfig(frame_mode=mode),
         )
     assert "SER_MEDIUM_ONNX_PATH" not in os.environ
-    assert parakeet_api.StreamingAnalyzer.load.call_count == (
-        0 if mode == "window" else 1
-    )
+    parakeet_api.StreamingAnalyzer.load.assert_called_once()
 
 
 def test_shadow_cli_window_and_onnx_paths(
@@ -777,7 +900,7 @@ def test_shadow_cli_window_and_onnx_paths(
     )
     assert paths == ["base.onnx", "candidate.onnx"]
     assert os.environ["SER_MEDIUM_ONNX_PATH"] == "original.onnx"
-    parakeet_api.StreamingAnalyzer.load.assert_not_called()
+    assert parakeet_api.StreamingAnalyzer.load.call_count == 2
 
 
 def test_shadow_hop_maps_to_window_without_streaming_api(

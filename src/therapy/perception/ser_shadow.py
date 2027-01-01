@@ -246,14 +246,26 @@ def _score_pcm(
     return score(analyzer, pcm, language=language)
 
 
+def _effective_frame_mode(
+    analyzer_kind: Literal["streaming", "utterance"], cfg: ShadowStreamConfig
+) -> Literal["hop", "window", "phrase"]:
+    if cfg.frame_mode == "phrase":
+        return "phrase"
+    return "hop" if analyzer_kind == "streaming" else "window"
+
+
 def _build_stream_config(api: Any, cfg: ShadowStreamConfig) -> object:
-    return _build_config(api.StreamConfig, cfg, frame_mode=cfg.frame_mode, max_concurrent_streams=1)
+    return _build_config(
+        api.StreamConfig, cfg,
+        frame_mode=_effective_frame_mode("streaming", cfg),
+        max_concurrent_streams=1,
+    )
 
 
 def _build_analysis_config(api: Any, cfg: ShadowStreamConfig) -> object:
     return _build_config(
         api.AnalysisConfig, cfg,
-        frame_mode="phrase" if cfg.frame_mode == "phrase" else "window",
+        frame_mode=_effective_frame_mode("utterance", cfg),
         schema_version="ser.utterance/v3",
     )
 
@@ -287,6 +299,7 @@ def _aggregate_model_summaries(
     latencies_ms: Sequence[float],
 ) -> dict[str, object]:
     status_counts: Counter[str] = Counter()
+    raw_status_counts: Counter[str] = Counter()
     label_counts: Counter[str] = Counter()
     bucket_counts: Counter[str] = Counter()
     phrase_counts: list[int] = []
@@ -294,11 +307,12 @@ def _aggregate_model_summaries(
     sad_fear_total = 0
 
     for item in summaries:
-        status = str(item["status"])
-        status_counts[status] += 1
+        validated_status = str(item.get("validated_status") or item["status"])
+        status_counts[validated_status] += 1
+        raw_status_counts[str(item["status"])] += 1
         top = item.get("top_label")
         bucket = item.get("steady_bucket")
-        if status == "ok" and isinstance(top, str):
+        if validated_status == "ok" and isinstance(top, str):
             ok_total += 1
             label_counts[top] += 1
             if isinstance(bucket, str):
@@ -316,6 +330,7 @@ def _aggregate_model_summaries(
 
     return {
         "status_counts": dict(status_counts),
+        "raw_status_counts": dict(raw_status_counts),
         "label_counts": dict(label_counts),
         "steady_bucket_counts": dict(bucket_counts),
         "ok_turns": ok_total,
@@ -358,7 +373,7 @@ def compare_models_on_audio(
         base_latencies.append(base_ms)
         cand_latencies.append(cand_ms)
 
-        if base_sum["status"] == "ok" and cand_sum["status"] == "ok":
+        if base_sum["validated_status"] == "ok" and cand_sum["validated_status"] == "ok":
             both_ok += 1
             if base_sum["top_label"] == cand_sum["top_label"]:
                 raw_agree += 1
@@ -378,12 +393,16 @@ def compare_models_on_audio(
             }
         )
 
+    baseline_kind = "streaming" if hasattr(baseline_analyzer, "open_stream") else "utterance"
+    candidate_kind = "streaming" if hasattr(candidate_analyzer, "open_stream") else "utterance"
     return {
         "mode": "staging_shadow_readonly",
         "baseline_model": baseline_label,
         "candidate_model": candidate_label,
-        "baseline_analyzer_kind": "streaming" if hasattr(baseline_analyzer, "open_stream") else "utterance",
-        "candidate_analyzer_kind": "streaming" if hasattr(candidate_analyzer, "open_stream") else "utterance",
+        "baseline_analyzer_kind": baseline_kind,
+        "candidate_analyzer_kind": candidate_kind,
+        "baseline_effective_frame_mode": _effective_frame_mode(baseline_kind, stream_config),
+        "candidate_effective_frame_mode": _effective_frame_mode(candidate_kind, stream_config),
         "stream_config": {
             "frame_mode": stream_config.frame_mode,
             "silence_rms_dbfs": stream_config.silence_rms_dbfs,
@@ -422,8 +441,7 @@ def _load_shadow_analyzer(
         os.environ["SER_MEDIUM_ONNX_PATH"] = str(onnx_path)
     try:
         if (
-            cfg.frame_mode != "window"
-            and getattr(api, "StreamingAnalyzer", None) is not None
+            getattr(api, "StreamingAnalyzer", None) is not None
             and getattr(api, "StreamConfig", None) is not None
         ):
             try:
@@ -486,8 +504,10 @@ def format_shadow_report(report: Mapping[str, object]) -> str:
     lines = [
         "# SER Staging Shadow Comparison (Read-Only)",
         "",
-        f"- **Baseline:** `{report['baseline_model']}` ({report['baseline_analyzer_kind']})",
-        f"- **Candidate:** `{report['candidate_model']}` ({report['candidate_analyzer_kind']})",
+        f"- **Baseline:** `{report['baseline_model']}` "
+        f"({report['baseline_analyzer_kind']}, frame_mode={report['baseline_effective_frame_mode']})",
+        f"- **Candidate:** `{report['candidate_model']}` "
+        f"({report['candidate_analyzer_kind']}, frame_mode={report['candidate_effective_frame_mode']})",
         (
             f"- **Framing:** `frame_mode={cfg['frame_mode']}`, "
             f"`silence_rms_dbfs={cfg['silence_rms_dbfs']}`, "
