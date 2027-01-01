@@ -311,6 +311,20 @@ test-smoke: ## Browser-free capture, backup, password, PIN, route and client con
 test-voice-regressions: ## Check microphone startup, recovery and full-server replies in Chromium
 	$(PY) -m pytest -n 0 -q @tests/voice-regressions.txt $(ARGS)
 
+ifneq ($(wildcard src/therapy_care),)
+CARE_VOICE_TESTS := \
+	tests/care/reload/test_care_graceful_reload.py::test_routing_table_uses_exact_sid_cookie_owner_default_and_body_session_keys \
+	tests/care/reload/test_care_graceful_reload.py::test_h11_ingress_keepalive_cutover_peer_header_and_ws_splice
+endif
+
+.PHONY: test-voice-parity
+test-voice-parity: ## Mandatory production-parity voice ingress, admission-ordering and transport gate
+	PYTEST_ADDOPTS= $(PY) -m pytest -q -p no:cacheprovider -p tests.utils.voice_parity_plugin -m "$(if $(CARE_VOICE_TESTS),,integration or e2e)" \
+		tests/suites/integration/test_voice_production_parity.py \
+		tests/suites/integration/test_accounts_voice_channel_lock.py \
+		tests/suites/integration/test_voice_turn_pipeline.py::test_a_suspended_turn_end_cannot_consume_the_next_turn \
+		tests/suites/e2e/test_voice_production_parity_e2e.py $(CARE_VOICE_TESTS) $(ARGS)
+
 .PHONY: test-menu-regressions
 test-menu-regressions: ## Check notification routing and keyboard-only device unlock through the More menu
 	$(PY) -m pytest -n 0 -q @tests/menu-regressions.txt $(ARGS)

@@ -344,6 +344,10 @@ export class CaptureRuntime {
 
   letOthersPass(id) { if (this.#dispatch.letOthersPass(id)) this.pump(); }
 
+  blocksRecovery(id, record, waitingForReplay) {
+    return this.#dispatch.blocksRecovery(id, record, waitingForReplay);
+  }
+
   draining(id) { return this.#dispatch.draining(id); }
 
   allowPosts(lease) { this.#dispatch.allowPosts(lease); }
@@ -564,7 +568,7 @@ export class CaptureRuntime {
     if (segmentCount > 0) this.#dispatch.cancelProvisional(id);
     const onset = this.#dispatch.captureOnset(id);
     const captureMode = this.#dispatch.captureMode(id);
-    const candidate = {id, owner, session, ordinal, revision, rate, pcm, persona, accountId, createdAt: Date.now(),
+    const candidate = {id, owner, session, ordinal, revision, rate, pcm, persona, accountId, createdAt: effect.createdAt ?? Date.now(),
       ...(segmentCount > 0 ? {segmentCount} : {}),
       ...(onset ? {onset} : {}), ...(captureMode ? {captureMode} : {})};
     const intent = this.#store.storageState === "never-opened"

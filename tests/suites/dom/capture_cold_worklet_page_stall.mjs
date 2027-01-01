@@ -27,7 +27,7 @@ class Track extends EventTarget {
   stop() { this.readyState = "ended"; }
 }
 
-async function take(t, {lateSource = false} = {}) {
+async function take(t, {lateSource = false, pauseAt, clockStep = 0} = {}) {
   const keys = ["document", "window", "MediaStream", "AudioWorkletNode",
     "AudioWorkletProcessor", "registerProcessor", "currentFrame"];
   const saved = Object.fromEntries(keys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
@@ -65,7 +65,15 @@ async function take(t, {lateSource = false} = {}) {
     disconnect() {}
   };
   t.mock.method(performance, "now", () => elapsed);
-  t.mock.method(Date, "now", () => 1_000_000 + elapsed);
+  let phase, paused = false, wallShift = 0;
+  t.mock.method(Date, "now", () => {
+    const wall = 1_000_000 + elapsed + wallShift;
+    if (pauseAt && phase === pauseAt && !paused) {
+      paused = true;
+      elapsed += 6;
+    }
+    return wall;
+  });
   const nowUs = () => (performance.timeOrigin + elapsed) * 1000;
 
   const wire = [], effects = [];
@@ -128,8 +136,10 @@ async function take(t, {lateSource = false} = {}) {
     graph.input({type: "arm", id, mode: "manual", pressUs: nowUs(), deliveredUs: nowUs()});
     graph.input({type: "promote", id, mode: "hold"});
     elapsed += 4;
+    phase = "attach";
     graph.attach(new MediaStream([new Track()]), {microphoneDeliveredUs: nowUs()});
     for (const command of workerCommands.splice(0)) core.receive(command);
+    phase = "render";
     if (!lateSource) pumpWorklet();
     const attachedAt = elapsed;
     for (let i = 0; i < quantaInStall; i += 1) render({voiced: !lateSource});
@@ -137,7 +147,10 @@ async function take(t, {lateSource = false} = {}) {
     assert.equal(graph.waitingForMicrophone, true);
     if (lateSource) pumpWorklet();
 
+    phase = "receipt";
+    wallShift = clockStep;
     await servicePage();
+    if (pauseAt) assert.ok(paused);
     for (let i = 0; i < 20; i += 1) {
       pumpWorklet();
       render();
@@ -177,6 +190,21 @@ test("a 120 ms page stall at attachment sends every buffered sample of the cold 
 
 test("a cold hold whose worklet actually starts 120 ms late is kept as late_source", async t => {
   const {samples, terminal} = await take(t, {lateSource: true});
+  assert.deepEqual(samples, []);
+  assert.equal(terminal?.type, "draft");
+  assert.equal(terminal.reason, "late_source");
+});
+
+for (const pauseAt of ["attach", "receipt"]) {
+  test(`a scheduling pause during the ${pauseAt} clock read keeps the complete cold hold`, async t => {
+    const {samples, terminal, expected} = await take(t, {pauseAt});
+    assert.equal(terminal?.type, "publication", terminal?.reason);
+    assert.deepEqual(samples, expected);
+  });
+}
+
+test("a wall clock step during the stall invalidates the opening proof", async t => {
+  const {samples, terminal} = await take(t, {clockStep: 6});
   assert.deepEqual(samples, []);
   assert.equal(terminal?.type, "draft");
   assert.equal(terminal.reason, "late_source");

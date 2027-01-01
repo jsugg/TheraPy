@@ -30,6 +30,7 @@
   let legacyControllerUpdateNeeded = false;
   let explicitReload = false;
   let notice;
+  let checkedInstalledUpdate = false;
   const announced = new Set();
   const guards = new Set();
 
@@ -106,7 +107,7 @@
     });
 
     if (!visible()) markHidden();
-    void queryController();
+    void queryController().then(offerUpdate);
     void registerWorker().catch(() => {});
   }
 
@@ -205,9 +206,11 @@
 
   async function queryWaiting() {
     const worker = registration?.waiting;
-    if (!worker || !hadController) return;
-    const response = await queryWorker(worker, { type: "sw_version" });
+    if (!worker || !navigator.serviceWorker.controller) return;
+    const response = await queryWorker(worker, { type: "sw_version" }, SERVER_TIMEOUT_MS);
     if (registration.waiting !== worker || typeof response?.version !== "string") return;
+    // A first visit can be claimed and then receive its next release without navigating.
+    hadController = true;
     const newlyWaiting = waitingWorker !== worker;
     waitingWorker = worker;
     waitingVersion = response.version;
@@ -299,7 +302,7 @@
       };
       const timeout = setTimeout(() => done("failed"), ACTIVATION_TIMEOUT_MS);
       worker.addEventListener?.("statechange", check);
-      void queryWorker(worker, { type: "SKIP_WAITING" }, SERVER_TIMEOUT_MS).then((response) => {
+      void queryWorker(worker, { type: "SKIP_WAITING" }, ACTIVATION_TIMEOUT_MS).then((response) => {
         if (response?.reason === "other_tabs") return done("other_tabs");
         if (response?.accepted === false) return done("failed");
         check();
@@ -376,8 +379,25 @@
     }
   }
 
+  async function announceInstalledUpdate() {
+    if (checkedInstalledUpdate || !hadController || !pageShellVersion || blocked()) return;
+    checkedInstalledUpdate = true;
+    try {
+      if (!await caches.has(pageShellVersion)) return;
+      const cache = await caches.open(pageShellVersion);
+      if (!await cache.delete("/.therapy-updated")) return;
+    } catch {
+      return;
+    }
+    feedback("updateApplied", "app-updated");
+  }
+
   function offerUpdate() {
-    if (!isAvailable() || !visible() || wake || reloading || !window.Toast || !window.I18n) return;
+    if (!visible() || wake || reloading || !window.Toast || !window.I18n) return;
+    if (!isAvailable()) {
+      void announceInstalledUpdate();
+      return;
+    }
     if (blocked()) {
       if (notice) {
         notice.cancel();

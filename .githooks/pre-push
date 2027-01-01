@@ -18,6 +18,10 @@ attr_on=0
 #    commit message — this re-checks commits made with --no-verify or created
 #    by other tooling. Cheapest gate, so it runs first.
 zero='0000000000000000000000000000000000000000'
+refs_file=$(mktemp)
+trap 'rm -f "$refs_file"' EXIT
+cat > "$refs_file"
+
 fail=0
 while IFS=' ' read -r local_ref local_oid remote_ref remote_oid; do
   [ -n "$local_ref" ] || continue
@@ -58,7 +62,7 @@ while IFS=' ' read -r local_ref local_oid remote_ref remote_oid; do
       fi
     done
   fi
-done
+done < "$refs_file"
 if [ "$fail" -ne 0 ]; then
   echo "pre-push: fix the ref/commit/tag above (amend/rebase/rename) and push again." >&2
   exit 1
@@ -72,4 +76,5 @@ make lint
 uv run --locked python tests/suites/dom/test_capture_native_source_marker.py
 uv run --locked python tests/suites/unit/test_ordered_dispatch_http.py
 uv run --locked python -m tests.suites.unit.test_password_policy
+uv run --locked python -m tests.scripts.pre_push_voice_gate --refs-file "$refs_file"
 make typecheck-host

@@ -13,6 +13,7 @@
       messageText: "Message text",
       send: "Send",
       talk: "Hold to talk",
+      talkDesktop: "Click or hold to talk",
       handsFree: "Hands-free",
       voiceReplies: "Voice replies",
       presenceReady: "Ready",
@@ -137,6 +138,7 @@
         + "Could you try again?",
       requestFailed: "That action did not finish. Try again.",
       updateReady: "Update ready",
+      updateApplied: "TheraPy has been updated.",
       refreshApp: "Refresh",
       updateBusyNotice: "Finish your current message or call before refreshing.",
       updateInProgress: "Updating TheraPy…",
@@ -487,6 +489,7 @@
       messageText: "Texto del mensaje",
       send: "Enviar",
       talk: "Mantén presionado para hablar",
+      talkDesktop: "Haz clic o mantén para hablar",
       handsFree: "Manos libres",
       voiceReplies: "Respuestas de voz",
       presenceReady: "Lista",
@@ -604,6 +607,7 @@
         + "¿Lo intentamos de nuevo?",
       requestFailed: "La acción no terminó. Inténtalo de nuevo.",
       updateReady: "Actualización lista",
+      updateApplied: "TheraPy se ha actualizado.",
       refreshApp: "Recargar",
       updateBusyNotice: "Termina tu mensaje o llamada antes de recargar.",
       updateInProgress: "Actualizando TheraPy…",
@@ -922,6 +926,7 @@
       messageText: "Texto da mensagem",
       send: "Enviar",
       talk: "Mantenha pressionado para falar",
+      talkDesktop: "Clique ou segure para falar",
       handsFree: "Mãos livres",
       voiceReplies: "Respostas por voz",
       presenceReady: "Pronta",
@@ -1039,6 +1044,7 @@
         + "Vamos tentar de novo?",
       requestFailed: "A ação não foi concluída. Tente novamente.",
       updateReady: "Atualização pronta",
+      updateApplied: "TheraPy foi atualizado.",
       refreshApp: "Recarregar",
       updateBusyNotice: "Termine sua mensagem ou ligação antes de recarregar.",
       updateInProgress: "Atualizando o TheraPy…",
@@ -1406,10 +1412,24 @@
     return true;
   }
 
+  function finePointerMatches() {
+    return typeof window.matchMedia === "function" && window.matchMedia("(pointer: fine)").matches;
+  }
+
+  function applyDesktop(root = document) {
+    const finePointer = finePointerMatches();
+    root.querySelectorAll("[data-i18n][data-i18n-desktop]").forEach((element) => {
+      const next = t(finePointer ? element.dataset.i18nDesktop : element.dataset.i18n);
+      if (element.textContent !== next) element.textContent = next;
+    });
+  }
+
   function apply(root = document) {
     document.documentElement.lang = locale;
+    const finePointer = finePointerMatches();
     root.querySelectorAll("[data-i18n]").forEach((element) => {
-      element.textContent = t(element.dataset.i18n);
+      const key = finePointer && element.dataset.i18nDesktop ? element.dataset.i18nDesktop : element.dataset.i18n;
+      element.textContent = t(key);
     });
     root.querySelectorAll("[data-i18n-aria]").forEach((element) => {
       element.setAttribute("aria-label", t(element.dataset.i18nAria));
@@ -1427,4 +1447,5 @@
   } else {
     apply(document);
   }
+  window.matchMedia?.("(pointer: fine)")?.addEventListener?.("change", () => applyDesktop(document));
 })();

@@ -12,6 +12,8 @@ import {PcmResampler, floatToPcm16} from "../capture-v61/mic-capture-pcm.js";
 const RELAY_RATE = 16000;
 const RELAY_BLOCK = 160;
 const RELAY_AHEAD_MS = 40;
+const RELAY_INFLIGHT_SAMPLES = RELAY_BLOCK * 3;
+const RELAY_RENDER_FRESH_MS = 25;
 const MARKER_MODULUS = 2 ** 24;
 const SECOND_US = 1_000_000;
 const RAW_CLOCK_ALLOWANCE_US = 20_000;
@@ -922,7 +924,11 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
           relay.lastProgressMs = performance.now();
           relay.delivered += channel.length;
           const last = frameBlocks.at(-1);
-          if (last.relayFirst !== undefined) relay.renderedThrough = last.relayFirst + last.length;
+          if (last.relayFirst !== undefined) {
+            relay.renderedThrough = last.relayFirst + last.length;
+            relay.renderedAt = performance.now();
+            relay.wakeWriter?.();
+          }
           trimNativeTail(relay);
           finishRelayDrain(relay);
         }
@@ -1122,6 +1128,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       if (relay.stopped) return;
       relay.preflightStaged?.();
       relay.stopped = true;
+      relay.wakeWriter?.();
       trimNativeTail(relay);
       relay.finishClockWait?.("retired");
       counterPort?.postMessage("close");
@@ -1255,6 +1262,18 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       relay.clockReply = () => finishClockWait(ledger.nativeRelayClockStatus(source) === "proved" ? "accepted" : "rejected");
     }
 
+    function waitWriteSlot(ms) {
+      return new Promise(resolve => {
+        const done = () => {
+          if (relay.wakeWriter === done) relay.wakeWriter = null;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(done, Math.max(1, ms));
+        relay.wakeWriter = done;
+      });
+    }
+
     async function write(pcm, boundary = false) {
       const first = tail.produced;
       tail.produced += pcm.length;
@@ -1267,10 +1286,22 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       while (!relay.stopped && (joined.length - offset >= RELAY_BLOCK || boundary && offset < joined.length)) {
         const length = Math.min(RELAY_BLOCK, joined.length - offset);
         const blockMs = length * 1000 / RELAY_RATE;
-        while (!relay.stopped && Math.max(due, performance.now()) + blockMs - performance.now() > RELAY_AHEAD_MS) {
-          await new Promise(resolve => setTimeout(resolve, Math.max(1, due + blockMs - RELAY_AHEAD_MS - performance.now())));
+        while (!relay.stopped) {
+          const now = performance.now();
+          const aheadWait = Math.max(due, now) + blockMs - now - RELAY_AHEAD_MS;
+          const inflight = relay.written - relay.renderedThrough;
+          const renderFresh = relay.renderedAt !== undefined && now - relay.renderedAt < RELAY_RENDER_FRESH_MS;
+          const backpressured = !relay.rawEof && relay.renderedThrough > 0 && inflight >= RELAY_INFLIGHT_SAMPLES && renderFresh;
+          if (aheadWait <= 0 && !backpressured) break;
+          const waitMs = backpressured
+            ? Math.max(aheadWait, Math.min(blockMs, RELAY_RENDER_FRESH_MS - (now - relay.renderedAt)))
+            : aheadWait;
+          await waitWriteSlot(waitMs);
         }
         if (relay.stopped) break;
+        if (!relay.rawEof && relay.renderedThrough > 0 && relay.written - relay.renderedThrough >= RELAY_INFLIGHT_SAMPLES) {
+          due = Math.max(due, performance.now() + RELAY_AHEAD_MS - blockMs);
+        }
         const data = new Float32Array(2 * length);
         data.set(joined.subarray(offset, offset + length));
         for (let i = 0; i < length; i++) data[length + i] = ((relay.written + i) % MARKER_MODULUS + 1) / MARKER_MODULUS;

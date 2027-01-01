@@ -61,6 +61,7 @@ function capture(t, rate, {observeRecovered = false, deferAttach = false} = {}) 
   t.after(() => send({type: 'detach', source: 1}));
 
   const size = Math.floor(rate / 100);
+  const pacing = new PcmResampler(rate);
   const signal = Float32Array.from({length: size * 150}, (_, i) =>
     0.4 * Math.sin(i * 0.121) + 0.18 * Math.cos(i * 0.077) + 0.07 * Math.sin(i * 1.29));
   const plane = (chunk, index) => chunk.data.subarray(index * chunk.numberOfFrames, (index + 1) * chunk.numberOfFrames);
@@ -95,7 +96,8 @@ function capture(t, rate, {observeRecovered = false, deferAttach = false} = {}) 
     await ready();
   }
   async function play(lag = 0, drop = () => false) {
-    while (played < written.length - lag) {
+    const limit = lag ? Math.floor(pacing.supportedOutputCount(consumed) / 160) - lag : Infinity;
+    while (played < Math.min(written.length, limit)) {
       const chunk = written[played++];
       const markers = plane(chunk, 1);
       const first = Math.round(markers[0] * TAG_SCALE) - 1;
@@ -226,6 +228,7 @@ for (const rate of shardRate ? [Number(shardRate)] : RATES) {
       await c.packets(20, 4);
       const cut = c.frame;
       const rawEnd = c.last.end;
+      await c.advance(1);
       assert.ok(c.last.at + 1 < c.now(),
         'cancel is strictly between the last read and the next read at the current clock');
       c.cancel('A', c.last.at + 1, cut);

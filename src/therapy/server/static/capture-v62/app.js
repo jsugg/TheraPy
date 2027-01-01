@@ -2036,7 +2036,14 @@ function needsVoiceUpload(entry) {
   return !openSessionId || entry.undelivered || entry.postOwed === true;
 }
 
+function waitingForVoiceReplay(id) {
+  const entry = audioTurnOutbox.get(id);
+  return entry?.ledger && !needsVoiceUpload(entry);
+}
+
 async function keptPublications() {
+  // The store can announce drafts before the runtime has restored earlier publications.
+  if (!captureRuntime.hydrated) await captureRuntime.ready;
   if (!captureRecoveryStore || !([...audioTurnOutbox.values()].some(needsVoiceUpload)
     || [...unsentAudioTurnDrafts.values()].some(({record}) => record.nativePublication))) return [];
   const rows = await captureRecoveryStore.publications() ?? [];
@@ -2149,10 +2156,44 @@ async function readConversation(sessionId, { keptPermit = null, landing = null, 
     startHistoryPaging(sessionId, detail);
     // What still waits was drawn first and is newer than what is read.
     const waiting = [...chat.querySelectorAll(":scope > .msg")];
+    const arrived = waiting.filter((row) => row.dataset.turnId);
+    const detailIds = new Set();
+    const moveRowWithAttachments = (row, useSeq = false) => {
+      const attached = [];
+      let sibling = row.nextElementSibling;
+      while (sibling && (sibling.classList.contains("chat-reflection-strip") || sibling.classList.contains("care-safety-strip"))) {
+        attached.push(sibling);
+        sibling = sibling.nextElementSibling;
+      }
+      chat.append(row);
+      if (useSeq && row.dataset.presentationSeq !== undefined) {
+        positionByPresentationSeq(row, Number(row.dataset.presentationSeq));
+      }
+      if (attached.length) row.after(...attached);
+    };
     for (const turn of detail.turns || []) {
+      const turnSession = turn?.session_id ?? sessionId;
+      if (arrived.length && turn?.id != null && turnSession) {
+        detailIds.add(String(turn.id));
+        const existing = messageForTurn(turnSession, turn.id);
+        if (existing) {
+          const settledTurn = turn.session_id ? turn : { ...turn, session_id: turnSession };
+          settleDrawnRow(existing, settledTurn);
+          if (existing.classList.contains("assistant") && settledTurn.reflection) {
+            attachReflectionControls(existing, settledTurn.reflection);
+          }
+          if (persona && !existing.dataset.persona) existing.dataset.persona = persona;
+          moveRowWithAttachments(existing, Number.isSafeInteger(turn.presentation_seq));
+          continue;
+        }
+      }
       addMessage(turn.role, turn.text, turn.language, turn, persona);
     }
+    for (const row of arrived) {
+      if (row.isConnected && !detailIds.has(row.dataset.turnId)) moveRowWithAttachments(row, true);
+    }
     chat.append(...waiting.filter((row) => row.isConnected && !row.dataset.turnId));
+    if (arrived.length) rederiveLanguageDividers();
     drawQueuedMessagesForOpenSession();
     renderKeptPublications();
     reconcileDurableVoiceIntakeHistory(detail.voice_intakes || []);
@@ -3907,6 +3948,7 @@ function disconnectConversation(
   captureRuntime?.setPeer(null);
   activeChannel = null;
   channel = null;
+  renderKeptPublications();
   turnHoldActive = false; // a fresh peer never inherits a hold
   // Nor a turn it never carried, unless a released turn still waits for a channel.
   if (!hasNativeReleasedTurn()) Turn.reset();
@@ -7514,6 +7556,7 @@ function sendAudioTurnAgain(entry) {
   } else if (entry.ledger) {
     captureRuntime.letOthersPass(turnId);
     captureRuntime.retry(turnId, entry.undelivered);
+    renderKeptPublications();
   } else if (!queuedAudioTurns.some((message) => message.turn_id === turnId)) {
     queuedAudioTurns.push(...entry.messages);
     flushQueuedAudioTurns();
@@ -15126,6 +15169,7 @@ function initializeCaptureRuntime() {
     post: postKeptRecording,
     settled: keptRecordingSettled,
     publications: keptPublications,
+    blocked: (id, record) => captureRuntime.blocksRecovery(id, record, waitingForVoiceReplay),
     accountId: voiceAccountId,
   });
   setTimeout(releaseVoiceReconnectWait, AUDIO_TURN_PENDING_RESOLUTION_BUDGET_MS);
@@ -15598,7 +15642,7 @@ function applyCaptureEffect(effect) {
   } else if (type === "rejected") {
     settleRejectedAudioTurn(id, effect.reason, effect.quiet === true);
   }
-  if (["publication-restored", "publication-manual", "accepted", "rejected"].includes(type)) renderKeptPublications();
+  if (["publication-restored", "publication-manual", "publication-failed", "accepted", "rejected", "omitted"].includes(type)) renderKeptPublications();
 }
 
 function armExternalNativeGesture(atUs = captureClockUs(), replayed = false) {

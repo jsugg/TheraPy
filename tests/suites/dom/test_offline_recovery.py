@@ -260,17 +260,25 @@ def test_an_attempt_that_is_getting_somewhere_is_never_thrown_away(app: AppHarne
     assert not app.banner_visible
 
 
-def _hold_retry(app: AppHarness, wait_until: WaitUntil) -> None:
+def _hold_retry(app: AppHarness, wait_until: WaitUntil, *, real_clock: bool = False) -> None:
     app.break_endpoint("/api/offer")
     app.drive("failed")
-    app.let_attempts_run(30)
+    if real_clock:
+        # A page clock jump leaves a new microphone ahead of its worker. Expedite only setup.
+        for count in range(1, 6):
+            _wait_until_scheduled(app, count)
+            app.page.evaluate("() => Reconnect.now()")
+    else:
+        app.let_attempts_run(30)
     _wait_until_scheduled(app, 6)
     app.hang("/api/offer")
     app.repair_endpoint("/api/offer")
-    app.fast_forward(app.page.evaluate("() => Reconnect.DELAYS_MS.at(-1) / 1000"))
+    pause = app.page.evaluate("() => Reconnect.DELAYS_MS.at(-1) / 1000")
+    if not real_clock:
+        app.fast_forward(pause)
     wait_until(
         lambda: app.page.evaluate("() => connectionAttempt !== null") and len(app.held.get("/api/offer", [])) == 1,
-        4.0,
+        4.0 + (pause if real_clock else 0),
     )
 
 
@@ -368,11 +376,10 @@ def test_a_sign_that_it_may_work_now_is_acted_on_at_once(
         assert _attempts(app) == tried + 1, "one tap started multiple retries"
 
 
-@pytest.mark.fake_clock
 def test_a_microphone_tap_keeps_the_offer_already_in_flight(app: AppHarness, wait_until: WaitUntil) -> None:
     _live(app)
     assert app.page.evaluate("() => startVoiceInput()")
-    _hold_retry(app, wait_until)
+    _hold_retry(app, wait_until, real_clock=True)
     tried = _attempts(app)
     peer = app.page.evaluate_handle("() => __rtc.latest()")
     turn = _tap_open_microphone(app, pending=True)
@@ -384,7 +391,7 @@ def test_a_microphone_tap_keeps_the_offer_already_in_flight(app: AppHarness, wai
     app.page.wait_for_function(
         "id => nativeRows.get(id)?.policyAdmitted && nativeRows.get(id).sounded", arg=turn, timeout=4000,
     )
-    app.fast_forward(app.page.evaluate("() => Reconnect.DELAYS_MS.at(-1) / 1000"))
+    app.page.evaluate("() => new Promise(done => setTimeout(done, Reconnect.DELAYS_MS.at(-1)))")
 
     assert _attempts(app) == tried, "the pending peer was replaced"
     assert app.page.evaluate(

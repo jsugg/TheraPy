@@ -168,15 +168,20 @@ class OutageServer:
 
     def stop(self) -> None:
         """Take the whole server away at once, workers included."""
-        process, self._process = self._process, None
+        process = self._process
         if process is None:
             return
-        for pid in [process.pid, *self._family()]:
+        family = self._family()
+        process.kill()
+        for pid in family:
+            if pid == process.pid:
+                continue
             try:
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
         process.wait(timeout=30)
+        self._process = None
 
     def workers(self) -> dict[int, int]:
         """Each conversation worker's slot and pid, from the process table."""
@@ -186,9 +191,29 @@ class OutageServer:
         }
 
     def _family(self) -> dict[int, list[bytes]]:
-        """Every live process of this server, known by the port in its environment."""
+        """Find this server's processes even when workers start their own sessions."""
         found: dict[int, list[bytes]] = {}
-        for entry in Path("/proc").iterdir():
+        proc = Path("/proc")
+        if not proc.is_dir():
+            import psutil
+
+            process = self._process
+            if process is None or process.poll() is not None:
+                return found
+            try:
+                children = psutil.Process(process.pid).children(recursive=True)
+            except psutil.Error:
+                if process.poll() is None:
+                    raise
+                return found
+            for child in children:
+                try:
+                    found[child.pid] = [os.fsencode(arg) for arg in child.cmdline()]
+                except psutil.Error:
+                    # Even a child whose argv is unavailable must be stopped.
+                    found[child.pid] = []
+            return found
+        for entry in proc.iterdir():
             if not entry.name.isdigit():
                 continue
             try:

@@ -17,6 +17,7 @@ export class VoiceOutbox {
   #settled;
   #newSession;
   #publications;
+  #blocked;
   #accountId;
   #uploads = new AbortController();
   #busy = new Set();
@@ -31,13 +32,14 @@ export class VoiceOutbox {
   // when one would not have it now. `accountId()` returns null
   // for a local installation and undefined until the signed-in account is known.
   constructor({store, route, post, settled = () => {}, newSession = () => crypto.randomUUID().replaceAll("-", ""),
-    publications = async () => [], accountId = () => null}) {
+    publications = async () => [], blocked = () => false, accountId = () => null}) {
     this.#store = store;
     this.#route = route;
     this.#post = post;
     this.#settled = settled;
     this.#newSession = newSession;
     this.#publications = publications;
+    this.#blocked = blocked;
     this.#accountId = accountId;
     this.#unsubscribe = store.subscribe(() => this.pump());
     this.pump();
@@ -75,7 +77,8 @@ export class VoiceOutbox {
           continue;
         }
         if (belongs(record)) kept.push({
-          key: `record:${record.id}`, message: record, ready: !sending && (durable || memory),
+          key: `record:${record.id}`, message: record,
+          ready: !sending && (durable || memory) && (!wasReleased(record) || !this.#blocked(record.id, record)),
           send: () => this.#sendRecord(record, current, signal),
         });
       }
