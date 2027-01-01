@@ -335,6 +335,8 @@ test('releasing a hands-free turn via page clock publishes captured PCM and rese
   assert.ok(publication.first <= speechStart && publication.end >= releaseFrame,
     JSON.stringify({publication, speechStart, releaseFrame}));
   assert.equal(r.payload.length, publication.end - publication.first);
+  const differs = r.payload.findIndex((value, i) => value !== r.input[publication.first + i]);
+  assert.equal(differs, -1, `published PCM differs from captured input at sample ${publication.first + differs}`);
   assert.deepEqual(r.detector('endpoint'), [], 'stale endpoint fired after UI-released hands-free close');
 });
 

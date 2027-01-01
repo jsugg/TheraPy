@@ -163,17 +163,12 @@ def test_closing_the_view_sends_already_spoken_hands_free_speech_and_clears_capt
         "nativeGesture": None,
     }, after
     _wait_until_sent(app, deliveries, 1)
-    sent = _sent(app, deliveries)
-    assert len(sent) == 1, sent
-    first_sample, last_sample, contiguous = sent[0]
-    assert contiguous is True, sent
-    assert first_sample == 1, sent
-    assert last_sample >= 4_800, sent
+    assert _sent(app, deliveries) == [(1, SPOKEN, True)]
     app.page.wait_for_function("() => micTrack?.enabled === false")
     # Speech after closing hands-free must not open another turn.
     play(app, 8_000, SPOKEN)
     app.page.wait_for_timeout(2_500)
-    assert len(_sent(app, deliveries)) == 1, "it still listened after the view was closed"
+    assert _sent(app, deliveries) == [(1, SPOKEN, True)], "it still listened after the view was closed"
 
 
 @pytest.mark.parametrize("producer", CAPTURE_KIND_PARAMS)
@@ -232,24 +227,25 @@ def test_closing_hands_free_mid_speech_then_holding_to_talk_keeps_both_messages_
         app.receive({"type": "audio_turn_ack", "turn_id": turn, "status": "accepted",
                      "acceptance": "durable_audio", "session_id": "test-session"})
     _wait_until_sent(app, deliveries, 2)
-    sent = _sent(app, deliveries)
-    assert len(sent) == 2, f"expected both hands-free and manual hold to send, got {sent!r}"
-    hf_first, hf_last, hf_ok = sent[0]
-    hold_first, hold_last, hold_ok = sent[1]
-    assert hf_ok is True, sent
-    assert hf_first == 1, sent
-    assert hf_last >= 4_800, sent
-    assert hold_ok is True, sent
-    assert hold_first >= 20_001, sent
-    assert hold_last >= 26_000, sent
+    assert _sent(app, deliveries) == [(1, 12_000, True), (20_001, 30_000, True)]
     sent_wire = app.page.evaluate(
         "() => (window.__rtc?.channel()?.sent || []).map(JSON.parse)"
     )
+    turn_ids = [
+        str(m["turn_id"])
+        for m in sent_wire
+        if m.get("type") == "audio_turn" and m.get("phase") == "begin"
+    ]
+    assert len(turn_ids) == 2, turn_ids
+    hf_id, manual_id = turn_ids
+    assert hf_id != manual_id, turn_ids
     speaking_ends = [
-        m for m in sent_wire
+        (str(m.get("turn_id")), str(m.get("reason")))
+        for m in sent_wire
         if m.get("type") == "user_speaking" and m.get("active") is False
     ]
-    assert all(m.get("reason") == "endpoint" for m in speaking_ends), speaking_ends
+    assert speaking_ends[:2] == [(hf_id, "endpoint"), (manual_id, "endpoint")], speaking_ends
+    assert all(entry == (manual_id, "sending") for entry in speaking_ends[2:]), speaking_ends
 
 
 def test_clicking_the_portrait_does_not_open_focus_or_hands_free(app: AppHarness) -> None:
