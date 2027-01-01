@@ -14,6 +14,7 @@ from playwright.sync_api import Browser, expect, sync_playwright
 from tests.suites.dom.harness import ORIGIN, AppHarness, wait_for_client
 from tests.suites.dom.test_check_ins import (
     assert_check_in_card_layout,
+    assert_past_check_in_status_pills_fit,
     open_check_ins,
     stub_check_ins,
 )
@@ -1171,3 +1172,9 @@ def test_check_in_card_choices_fit_and_read_in_order(
     device: AppHarness, locale: str, actions: list[str], start: str,
 ) -> None:
     assert_check_in_card_layout(device, locale, actions, start)
+
+
+def test_past_check_in_waited_status_pill_fits_both_browsers_and_shells(
+    device: AppHarness,
+) -> None:
+    assert_past_check_in_status_pills_fit(device)
