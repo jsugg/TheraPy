@@ -627,11 +627,68 @@ def _is_profile_mismatch_error(api: Any, exc: BaseException) -> bool:
     )
 
 
+_FRAMING_FIELDS: tuple[tuple[str, str], ...] = (
+    ("stream_frame_mode", "frame_mode"),
+    ("silence_rms_dbfs", "silence_rms_dbfs"),
+    ("phrase_pause_hops", "phrase_pause_hops"),
+    ("phrase_min_active_hops", "phrase_min_active_hops"),
+    ("phrase_max_hops", "phrase_max_hops"),
+)
+
+
+def _framing_kwargs(
+    config_cls: Any, options: Mapping[str, Any], *, utterance: bool
+) -> dict[str, Any]:
+    params = inspect.signature(config_cls).parameters
+    accepts_kwargs = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs: dict[str, Any] = {}
+    if utterance and (accepts_kwargs or "schema_version" in params):
+        kwargs["schema_version"] = "ser.utterance/v3"
+    for opt_key, cfg_key in _FRAMING_FIELDS:
+        value = options.get(opt_key)
+        if value is None:
+            continue
+        if not accepts_kwargs and cfg_key not in params:
+            name = "AnalysisConfig" if utterance else "StreamConfig"
+            raise ValueError(f"Installed ser {name} does not support {cfg_key!r}")
+        kwargs[cfg_key] = value
+    return kwargs
+
+
+def _stream_config_kwargs(
+    config_cls: Any, common: Mapping[str, Any], options: Mapping[str, Any], *, limit: int
+) -> dict[str, Any]:
+    if options.get("stream_frame_mode") == "window":
+        raise ValueError("frame_mode='window' is only valid for UtteranceAnalyzer")
+    return {
+        **common,
+        "max_concurrent_streams": limit,
+        **_framing_kwargs(config_cls, options, utterance=False),
+    }
+
+
+def _analysis_config_kwargs(
+    config_cls: Any, common: Mapping[str, Any], options: Mapping[str, Any]
+) -> dict[str, Any]:
+    if options.get("stream_frame_mode") == "hop":
+        raise ValueError("frame_mode='hop' is only valid for StreamingAnalyzer")
+    return {
+        **common,
+        "timeout_floor_s": options.get("timeout_floor_s", 10.0),
+        "timeout_per_audio_second": options.get("timeout_per_audio_second", 2.0),
+        "worker_start_timeout_s": options.get("start_timeout_s", 120.0),
+        **_framing_kwargs(config_cls, options, utterance=True),
+    }
+
+
 def load_ser_analyzers(
     options: Mapping[str, Any], *, limit: int = 1
 ) -> tuple[StreamModel | None, BatchModel | None, Callable[[], None]]:
     """Load SER's streaming or batch analyzer with warm-up and v3 schema support."""
     from therapy.observability.inference_loads import install_inference_session_observer
+    from therapy.perception.ser_adapter import (
+        _FAST_MODEL_SHA256,  # pyright: ignore[reportPrivateUsage]
+    )
 
     # The observer imports ORT first, so apply SER's first-import policy here.
     os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")
@@ -648,10 +705,13 @@ def load_ser_analyzers(
         "max_threads": options.get("max_threads", 2),
         "isolation": "inline",
     }
+    batch_sha = options.get("expected_sha256")
+    stream_sha = os.environ.get("THERAPY_SER_MODEL_SHA256") or options.get("stream_expected_sha256")
+    medium_sha = stream_sha or (None if batch_sha == _FAST_MODEL_SHA256 else batch_sha)
     batch_args = {
         "profile": batch_profile,
         "model_path": model_path,
-        "expected_sha256": options.get("expected_sha256"),
+        "expected_sha256": batch_sha,
     }
     has_batch = getattr(api, "UtteranceAnalyzer", None) is not None
     stream_configured = _stream_onnx_env_configured()
@@ -660,6 +720,13 @@ def load_ser_analyzers(
         and config is not None
         and (not profile_configured or batch_profile == "medium")
     )
+    if options.get("stream_frame_mode") == "window":
+        if stream_configured:
+            raise ValueError(
+                "THERAPY_SER_FRAME_MODE='window' is only valid for UtteranceAnalyzer, not streaming SER"
+            )
+        if has_batch:
+            try_stream = False
     if try_stream and model_path is None:
         if stream_configured:
             raise ValueError(
@@ -675,24 +742,23 @@ def load_ser_analyzers(
         stream_args = {
             "profile": "medium",
             "model_path": model_path,
-            "expected_sha256": os.environ.get("THERAPY_SER_MODEL_SHA256")
-            or options.get("stream_expected_sha256"),
+            "expected_sha256": stream_sha,
         }
+        stream_cfg = config(**_stream_config_kwargs(config, common, options, limit=limit))
         try:
-            analyzer = stream.load(
-                **stream_args, config=config(**common, max_concurrent_streams=limit)
-            )
+            analyzer = stream.load(**stream_args, config=stream_cfg)
         except Exception as exc:
+            non_streaming = _is_non_streaming_artifact_error(api, exc)
             allow_fallback = (
                 not stream_configured
                 and has_batch
-                and (
-                    _is_non_streaming_artifact_error(api, exc)
-                    or (not profile_configured and _is_profile_mismatch_error(api, exc))
-                )
+                and (non_streaming or (not profile_configured and _is_profile_mismatch_error(api, exc)))
             )
             if not allow_fallback:
                 raise
+            # The probe verified a medium artifact. SER checks the digest before the profile.
+            if non_streaming and not profile_configured and batch_sha == _FAST_MODEL_SHA256:
+                batch_args["expected_sha256"] = medium_sha
         else:
             try:
                 warm_up_stream_model(
@@ -704,18 +770,18 @@ def load_ser_analyzers(
                 analyzer.close()
                 raise
             return analyzer, None, analyzer.close
-    analysis_kwargs: dict[str, Any] = {
-        **common,
-        "timeout_floor_s": options.get("timeout_floor_s", 10.0),
-        "timeout_per_audio_second": options.get("timeout_per_audio_second", 2.0),
-        "worker_start_timeout_s": options.get("start_timeout_s", 120.0),
-    }
-    if "schema_version" in inspect.signature(api.AnalysisConfig).parameters:
-        analysis_kwargs["schema_version"] = "ser.utterance/v3"
-    batch = api.UtteranceAnalyzer.load(
-        **batch_args,
-        config=api.AnalysisConfig(**analysis_kwargs),
-    )
+    analysis_cfg = api.AnalysisConfig(**_analysis_config_kwargs(api.AnalysisConfig, common, options))
+    try:
+        batch = api.UtteranceAnalyzer.load(**batch_args, config=analysis_cfg)
+    except Exception as exc:
+        if (
+            profile_configured or batch_profile == "medium" or model_path is None
+            or not _is_profile_mismatch_error(api, exc)
+        ):
+            raise
+        batch = api.UtteranceAnalyzer.load(
+            profile="medium", model_path=model_path, expected_sha256=medium_sha, config=analysis_cfg
+        )
     return None, batch, batch.close
 
 
