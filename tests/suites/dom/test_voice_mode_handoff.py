@@ -2,10 +2,13 @@
 
 import sys
 from array import array
+from contextlib import suppress
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import Route, expect
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from tests.suites.dom.harness import (
     MSTP_WITH_WORKLET_TWIN,
@@ -93,9 +96,23 @@ def test_manual_hold_keeps_its_audio_behind_pending_hands_free(
     page.wait_for_function(
         "() => __effects.some(e => e.name === 'capture.vad' && e.state === 'ready')", timeout=30_000,
     )
-    with page.expect_request(pattern, timeout=25_000):
-        page.evaluate("() => speak(1343)")
-        page.wait_for_function("() => window.played", timeout=12_000)
+    try:
+        with page.expect_request(pattern, timeout=25_000):
+            page.evaluate("() => speak(1343)")
+            page.wait_for_function("() => window.played", timeout=12_000)
+    except PlaywrightTimeoutError as error:
+        with suppress(PlaywrightError):
+            state = page.evaluate("""() => ({
+                played: window.played, context: __rampMic.context.state, live: voiceCaptureWasLive,
+                vad: __effects.filter(e => e.name === "capture.vad").map(e => e.state),
+                edges: __effects.filter(e => e.type === "detector").map(e => e.edge).slice(-12),
+                staged: staged.map(({id, pcm}) => ({id, samples: pcm.length})),
+                kept: __rampMic.kept.map(({id, reason, disposition, pcm}) =>
+                    ({id, reason, disposition, samples: pcm.length})),
+                effects: __captureLedger.workers.flatMap(w => w.effects).slice(-8),
+            })""")
+            error.add_note(f"First hands-free upload: {state}")
+        raise
     page.click("#focus-exit")
     expect(page.locator("#focus-mode")).to_be_hidden()
     use_keyboard = (
