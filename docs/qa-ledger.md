@@ -2,6 +2,12 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2027-01-01: Long check-in status pill overflowed its card and clipped off phone screens
+
+On Android in Reflections → *What's been sent*, a check-in that stayed in-app without a push notification rendered `.check-in-status` with `waitedNotSent` (*"No notification was sent for this one. It waited for you here."*) on one unbroken line that burst past `.check-in-meta`, `.check-in-entry-action`, and the right edge of the phone screen. `.check-in-status` in `src/therapy/server/static/styles.css` set `white-space: nowrap; border-radius: 999px;` without `max-width: 100%` or wrapping, while existing `test_check_ins.py` layout tests only rendered short one-word statuses (`Opened`, `Sent`, `Seen in the app`, `Confirmed`) and `test_snoozed_before_push_retry_is_available_in_history` omitted container-bounds assertions.
+
+Fixed in `src/therapy/server/static/styles.css`: `.check-in-status` now wraps cleanly within its container (`max-width: 100%`, `white-space: normal`, `overflow-wrap: anywhere`, `border-radius: 0.65rem`, `line-height: 1.35`, `text-align: start`) while keeping single-word status pills compact. Covered by `tests/suites/dom/test_check_ins.py` (`test_past_check_in_waited_status_pill_wraps_inside_card` and container-bounds checks on `test_snoozed_before_push_retry_is_available_in_history`) and `tests/suites/dom/test_push_resilience.py::test_past_check_in_waited_status_pill_fits_both_browsers_and_shells` across Chromium and WebKit, `v61` and `v62` shells, EN/ES/PT, and 320–1280 px (verifying card, meta, chevron-gutter, and viewport containment). In review, always populate status chips and metadata badges with their longest localized fallback strings (`waitedNotSent`, etc.) across EN/ES/PT at 320–414 px rather than only testing short happy-path labels.
+
 ## 2026-12-31 · An installed update could go unnoticed
 
 Closing the last window can activate a waiting service worker. On reopen the page already matched the worker, so neither the Refresh notice nor its menu entry appeared. The new shell now confirms the installation once after unlock.
