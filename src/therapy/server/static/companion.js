@@ -179,6 +179,14 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
       }
       return true;
     },
+    currentPlaybackTurn: () => {
+      const msg = state.playbackSelection?.button?.closest?.(".msg");
+      if (!msg?.dataset?.turnId) return null;
+      return {
+        sessionId: state.playbackSelection.sessionId || msg.dataset.sessionId || null,
+        turnId: msg.dataset.turnId,
+      };
+    },
     // Until `started` settles, the live player's start is no reply: it must not stop the message
     // the same touch plays.
     liveRepliesRestarting(started) {
@@ -1625,11 +1633,16 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     const button = msgEl.querySelector("button.play-button");
     if (!button) return Promise.resolve(false);
     const audio = sharedPlaybackAudio();
-    if (!audio.paused && audio.src === new URL(button.dataset.audioUrl, document.baseURI).href) {
-      if (options.autoAdvanceEnabled !== undefined && state.playbackSelection) {
+    const resolvedUrl = new URL(button.dataset.audioUrl, document.baseURI).href;
+    if (state.playbackSelection?.url === resolvedUrl && !audio.paused && !audio.ended && !audio.error) {
+      if (options.autoAdvanceEnabled !== undefined) {
         state.playbackSelection.autoAdvanceEnabled = options.autoAdvanceEnabled !== false;
       }
-      return Promise.resolve(true);
+      if (state.playbackSelection.playPromise) return state.playbackSelection.playPromise;
+      if (!state.playbackSelection.awaitingLoad && !audio.muted && audio.volume > 0
+        && audio.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+        return Promise.resolve(true);
+      }
     }
     return playAudio(button.dataset.audioUrl, button, options);
   }
@@ -1744,11 +1757,13 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
       scrollMessageIntoViewIfOffscreen(button.closest(".msg"));
     }
     // Where Luna stopped is kept until a play gets past it, not lost to one that never started.
-    return started.then(() => {
+    const settled = started.then(() => {
+      if (selection.playPromise === settled) selection.playPromise = null;
       if (state.playbackSelection !== selection) return false;
       if (!fromAutoAdvance && Number(button.dataset.resumeAt) === resumeAt) delete button.dataset.resumeAt;
-      return true;
+      return !audio.paused && !audio.ended && !audio.error && !audio.muted && audio.volume > 0;
     }, (error) => {
+      if (selection.playPromise === settled) selection.playPromise = null;
       console.debug("message audio did not start", error?.name, playbackDiagnostics(audio));
       if (state.playbackSelection === selection) {
         const abortedAfterPause = error?.name === "AbortError" && !selection.intendedToPlay;
@@ -1759,6 +1774,8 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
       }
       return false;
     });
+    selection.playPromise = settled;
+    return settled;
   }
 
   // Finds the immediately following `.msg` sibling in the same conversation container,

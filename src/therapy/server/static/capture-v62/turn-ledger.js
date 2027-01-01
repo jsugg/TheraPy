@@ -2375,6 +2375,7 @@ export class TurnLedger {
       session: row.session, granted: row.granted, safe};
     effects.push({type: "checkpoint", ...this.#identity(row), epoch: source.epoch, revision: checkpointRevision,
       ...(row.segmentCount > 0 ? {segmentCount: row.segmentCount} : {}),
+      ...(row.latched ? {latched: true} : {}),
       ...(rolloverReset ? {rolloverReset: true} : {}),
       pressUs: row.pressUs, nativePressUs: row.nativePressUs, nativeReleaseUs: row.nativeReleaseUs, granted: row.granted, safe,
       retryProved: safe !== null, raw: {first, end, pcm: readRange(source, first, end)}});
@@ -2493,7 +2494,10 @@ export class TurnLedger {
         pcm.set(body, prefix.length);
       }
       effects.push({type: "draft", ...this.#identity(row), first, end,
-        disposition: "unsent-complete", granted: true, memoryOnly: true, pcm});
+        disposition: "unsent-complete", granted: true, memoryOnly: true,
+        ...(row.segmentCount > 0 ? {segmentCount: row.segmentCount} : {}),
+        ...(row.latched ? {latched: true} : {}),
+        pcm});
     } else effects.push({type: "sealed", ...this.#identity(row), ...proposal});
   }
 

@@ -1044,6 +1044,7 @@ async function readLanding(landing, askedOn, viewGeneration) {
 }
 
 async function showLanding(landing, askedOn) {
+  landing.receivedAtMs ??= performance.now();
   const viewGeneration = conversationViewGeneration;
   if (landing.sessionId !== openSessionId) {
     noteLanding(landing, "another conversation");
@@ -1116,9 +1117,17 @@ async function hearLandingThenAcknowledge(landing, askedOn, viewGeneration, read
   } catch (error) {
     console.warn("[landing] could not play the answer it landed with", error);
   }
-  if (!heard) {
+  const stillAllowed = (typeof speakerOverride === "undefined" || speakerOverride)
+    && !(typeof isHardLocked === "function" && isHardLocked());
+  const audiblyPlaying = window.Companion?.isPlayingArchivedAudibly
+    ? window.Companion.isPlayingArchivedAudibly(reply)
+    : true;
+  if (!heard || !stillAllowed || !audiblyPlaying) {
     noteLanding(landing, "not heard");
     return;
+  }
+  if (typeof noteArchivedReplyStarted === "function" && reply?.dataset?.turnId) {
+    noteArchivedReplyStarted(landing.sessionId, reply.dataset.turnId);
   }
   // Acked from the transcript meanwhile, or the page moved on: nothing more to say.
   if (!landingsAwaitingView.delete(landing.landingId)) return;

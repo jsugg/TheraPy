@@ -325,9 +325,9 @@ export class RecoveryStore {
       for (const stamp of checkpoints) {
         const pcm = readCheckpointPcm(stamp, chunks.filter(chunk => chunk.id === stamp.id));
         if (pcm === null) continue;
-        if (!heard(pcm, stamp.rate)) {
+        if (!(stamp.segmentCount > 0) && !heard(pcm, stamp.rate)) {
           if (!pinned.has(stamp.id)) obsolete.push(stamp);
-        } else if (safeCheckpoint(stamp)
+        } else if (safeCheckpoint(stamp) && !(stamp.segmentCount > 0)
           && !heard(pcm.slice(stamp.safe.first - stamp.first, stamp.safe.end - stamp.first), stamp.rate)) {
           silentSafe.add(stamp.id);
         }
@@ -347,6 +347,8 @@ export class RecoveryStore {
             createdAt, ...(onset ? {onset} : {}), ...(captureMode ? {captureMode} : {}),
             checkpointRevision: revision, checkpointProofVersion: stamp.checkpointProofVersion,
             effect: {type: "checkpoint-draft", canSend: !pinned.has(id) && !silentSafe.has(id) && Boolean(safeCheckpoint(stamp)),
+              ...(stamp.segmentCount > 0 ? {segmentCount: stamp.segmentCount} : {}),
+              ...(stamp.latched === true ? {latched: true} : {}),
               disposition: releaseUs === null ? "unsent-partial" : "unsent-incomplete"}}});
         });
       }
@@ -361,7 +363,8 @@ export class RecoveryStore {
       // is discarded like the checkpoint itself (R39 3).
       for (const {record} of this.items()) {
         const {intent} = record;
-        if (record.effect.type === "checkpoint-draft" && intent?.pcm instanceof Int16Array
+        if (record.effect.type === "checkpoint-draft" && !(record.effect.segmentCount > 0 || intent?.segmentCount > 0)
+          && intent?.pcm instanceof Int16Array
           && !this.#attempted.has(intent.turnId) && !heard(intent.pcm, intent.rate)) this.discard(record.id);
       }
       this.#notify();
@@ -441,10 +444,10 @@ export class RecoveryStore {
     return bytes;
   }
 
-  #forgetBytes(ids) {
+  #forgetBytes(ids, {includeSegments = true} = {}) {
     for (const id of ids) {
       this.#checkpointBytes.delete(id);
-      this.#checkpointBytes.delete(SEGMENT_KEY_PREFIX + id);
+      if (includeSegments) this.#checkpointBytes.delete(SEGMENT_KEY_PREFIX + id);
       this.#publicationBytes.delete(id);
     }
   }
@@ -634,6 +637,7 @@ export class RecoveryStore {
         return {type: "draft", id, owner: stamp.owner, session: stamp.session, rate: stamp.rate,
           createdAt: stamp.createdAt, persona: stamp.persona, accountId: stamp.accountId,
           ...(stamp.segmentCount > 0 ? {segmentCount: stamp.segmentCount} : {}),
+          ...(stamp.latched === true ? {latched: true} : {}),
           ...(stamp.onset ? {onset: stamp.onset} : {}),
           ...(stamp.captureMode ? {captureMode: stamp.captureMode} : {}),
           disposition: stamp.releaseUs === null ? "unsent-partial" : "unsent-incomplete",
@@ -931,7 +935,10 @@ export class RecoveryStore {
       const savedPcm = delivery ? saved?.pcm ?? saved?.raw?.pcm : saved?.pcm;
       if (checkpoint && !savedPcm) return null;
       if (checkpoint && saved.revision !== record.checkpointRevision) return later();
-      const segmentCount = record.ids.length === 1 && record.effect.segmentCount > 0 ? record.effect.segmentCount : undefined;
+      const segmentCount = record.ids.length === 1
+        ? (record.effect.segmentCount > 0 ? record.effect.segmentCount
+          : saved?.segmentCount > 0 ? saved.segmentCount : undefined)
+        : undefined;
       const rawPcm = saved ? normalizePcm(savedPcm, saved.rate) : select(record.effect);
       const pcm = rawPcm ?? (segmentCount ? new Int16Array(0) : null);
       if (!pcm || (!segmentCount && !pcm.length)) return null;
@@ -1047,7 +1054,7 @@ export class RecoveryStore {
           continue;
         }
         if (op.type === "discard" && saved === false) return false;
-        if (saved) this.#forgetBytes(op.type === "discard" ? saved : op.record.ids);
+        if (saved) this.#forgetBytes(op.type === "discard" ? saved : op.record.ids, {includeSegments: op.type === "discard"});
         this.#dirty.delete(key);
         if (op.type === "retain") {
           if (saved) this.#entries.set(key, {record: saved, durable: true, resendable: resendableDraft(saved)});
@@ -1112,7 +1119,7 @@ export class RecoveryStore {
     return [...affected];
   }
 
-  async stageSegment(groupId, segmentIndex, pcm, sha256) {
+  async stageSegment(groupId, segmentIndex, pcm, sha256, {isFinalTail = false} = {}) {
     const database = this.#database;
     if (!database || this.#closed || typeof groupId !== "string" || !groupId
       || !Number.isSafeInteger(segmentIndex) || segmentIndex < 0 || this.#revoked.has(groupId)) return false;
@@ -1126,6 +1133,7 @@ export class RecoveryStore {
           pcm: copy,
           sha256,
           uploaded: false,
+          ...(isFinalTail ? {isFinalTail: true} : {}),
         });
         const all = await resultOf(audio.index("turn").getAll(SEGMENT_KEY_PREFIX + groupId));
         return all.reduce((sum, row) => sum + (row.pcm?.byteLength ?? 0), 0);
@@ -1151,6 +1159,7 @@ export class RecoveryStore {
           pcm: existing?.pcm ?? null,
           sha256,
           uploaded: true,
+          ...(existing?.isFinalTail ? {isFinalTail: true} : {}),
         });
         return true;
       });
@@ -1171,6 +1180,7 @@ export class RecoveryStore {
           segmentIndex: row.first,
           sha256: row.sha256,
           uploaded: row.uploaded === true,
+          isFinalTail: row.isFinalTail === true,
           pcm: row.pcm instanceof Int16Array ? row.pcm : null,
         }))
         .sort((a, b) => a.segmentIndex - b.segmentIndex);

@@ -798,7 +798,7 @@ def test_interrupted_latched_recording_stays_as_recoverable_draft_and_sends_on_c
             }),
         )
 
-    app.page.route("**/api/sessions/*/voice-segments/**", handle_segment)
+    app.page.context.route("**/api/sessions/*/voice-segments/**", handle_segment)
     _live_conversation(app)
 
     app.page.locator("#mic").click()
@@ -822,7 +822,14 @@ def test_interrupted_latched_recording_stays_as_recoverable_draft_and_sends_on_c
     assert finalized == [], "interrupted latched draft must wait for explicit owner Send click"
     assert app.page.locator("[data-voice-unsent-send]").count() == 1
 
-    # Owner explicitly clicks Send on the draft -> finalizes the full stitched recording!
+    # Reload the page: manual draft card must rebuild from IndexedDB, still never auto-discarded!
+    app.reopen()
+    _live_conversation(app)
+    app.page.wait_for_selector("[data-voice-unsent-send]", timeout=6000)
+    assert deleted_urls == [], "reloaded VoiceOutbox must not auto-discard interrupted latched draft"
+    assert finalized == [], "reloaded interrupted latched draft must wait for explicit owner Send click"
+
+    # Owner explicitly clicks Send on the reloaded draft -> finalizes the full stitched recording!
     app.page.locator("[data-voice-unsent-send]").click()
     waited = 0
     while not finalized and waited < 8000:

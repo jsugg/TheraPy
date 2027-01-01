@@ -456,7 +456,7 @@ export class CaptureRuntime {
           else graph.releaseCard(effect.id);
         }
         const ids = effect.ids ?? [effect.id];
-        if (kept && wasReleased({effect})) this.#handOver(ids);
+        if (kept && wasReleased({effect}) && !effect.segmentFault) this.#handOver(ids);
         else this.#omit(ids);
         break;
       }
