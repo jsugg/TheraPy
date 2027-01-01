@@ -2,6 +2,13 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2027-01-01 · A short reply played twice while hidden
+
+On staging v116, one typed question produced one saved “Azul.” and two audible renditions in desktop Chrome. The meter picked up 14 voiced blocks on WebRTC followed by 14 from the archive. Pipecat discarded the last partial 40 ms block in a local reproduction, so the incomplete live delivery triggered recovery.
+
+- `test_live_playout_reports_only_pcm_flushed_to_webrtc` checks every sample through the final write. Only the transport gets trailing zeros. A rejected write must leave the reply incomplete. Check the original duration, archive and streamed speech count.
+- `test_hidden_one_word_answer_is_heard_once_across_rtp_and_archive` measures both sources for the same answer as the hidden page reads its saved copy and receives a late transcript on return. Check live delivery and total loss with both archive players. Repeat on a phone with an independent recording and listen for a clipped ending, a repeat or a volume change.
+
 ## 2027-01-01 · Android lost speech and replies across app switches
 
 Three exchanges failed on the installed staging app with app lock and Push enabled. The first hands-free reply produced a notification while the owner was away. A long hold ended mid-sentence in the accepted PCM, its upload disconnected, and the spoken answer waited for a second return. A later hands-free message reached the server only on return. Switching away during its reply produced a gap, a skip, repeated words and a level change. Matching intake and archive digests rule out a change to the accepted PCM during storage. The recording does not establish where the microphone lost words or which device route changed.
