@@ -295,8 +295,11 @@ verify-lanes: ## Collect every lane, record counts, diff against the last run
 
 .PHONY: test-smoke
 test-smoke: ## Browser-free capture, backup, password, PIN, route and client contracts
-	$(PY) -m pytest -q -p no:cacheprovider \
+	$(PY) -m pytest -q -p no:cacheprovider -p tests.utils.smoke_plugin \
 		tests/suites/dom/test_capture_native_source_marker.py::test_native_marker_graph \
+		tests/suites/dom/test_capture_native_source_marker.py::test_native_cutoff_smoke \
+		tests/suites/dom/test_a_held_turn_before_the_mic_is_ready_is_not_lost.py::test_cold_worklet_clock_sampling \
+		tests/suites/unit/test_capture_navigation_anchor.py::test_native_reader_copy_to_anchor_matches_only_read_source \
 		tests/suites/dom/test_capture_clock_checkpoint_refresh.py::test_clock_proof_refreshes_unsafe_first_checkpoint_and_guards_edges \
 		tests/suites/unit/test_ordered_dispatch_http.py::test_ordered_dispatch_preserves_capture_mode_on_voice_upload \
 		tests/suites/unit/test_capture_smart_turn_endpoint.py::test_smart_turn_fallback_smoke \

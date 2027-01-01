@@ -2,26 +2,21 @@
 
 from __future__ import annotations
 
-import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
+
+from tests.utils.node_contract import check_node_tests
 
 pytestmark = pytest.mark.unit
 
 
 def test_the_voice_outbox_delivers_what_the_page_kept() -> None:
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("requires the host Node runtime")
     runner = Path(__file__).with_name("voice-outbox.test.mjs")
-    result = subprocess.run(
-        [node, "--test", str(runner)],
-        cwd=runner.parents[3],
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=False,
+    check_node_tests(
+        runner, 10, timeout=120, cwd=runner.parents[3],
+        required=(
+            "one conversation's kept recordings are posted in the order they were spoken, one after another",
+            "an unreleased partial draft is still discarded when a prior live upload blocks its conversation",
+        ),
     )
-    assert result.returncode == 0, result.stdout + result.stderr
