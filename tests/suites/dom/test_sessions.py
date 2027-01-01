@@ -488,7 +488,11 @@ def test_reconnecting_updates_the_already_open_list(app: AppHarness, late: bool)
                     Object.defineProperty(document, "visibilityState", {
                         configurable: true, value: hidden ? "hidden" : "visible",
                     });
-                    document.dispatchEvent(new Event("visibilitychange"));
+                    if (hidden) {
+                        window.dispatchEvent(new PageTransitionEvent("pagehide"));
+                    } else {
+                        document.dispatchEvent(new Event("visibilitychange"));
+                    }
                     await hiddenPageDisconnect;
                 }
             }"""

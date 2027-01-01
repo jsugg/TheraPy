@@ -24602,8 +24602,9 @@ async def run_bot(
         client_turn_id: str | None = None,
         *,
         dedupe: bool = True,
-    ) -> tuple[int, bool]:
-        """Persist one typed turn, materializing a fresh session if needed; `(id, inserted)`."""
+        duplicate: threading.Event | None = None,
+    ) -> int:
+        """Persist one typed turn, materializing a fresh session if needed; its id."""
         nonlocal session_has_user_turn, pending_typed_dispatches
         has_client_id = (
             isinstance(client_turn_id, str)
@@ -24650,10 +24651,12 @@ async def run_bot(
                 # Cancelling the waiter does not stop an SQLite write already running.
                 if dispatch_done.is_set():
                     pipeline_loop.call_soon_threadsafe(_wake_reconnect_continuation)
+            elif duplicate is not None:
+                duplicate.set()
         if inserted:
             peer_admission.note_use(webrtc_connection.pc_id)
             _persisted("turn", "success", len(text.encode("utf-8")))
-        return stored_turn_id, inserted
+        return stored_turn_id
 
     def _confirm_persisted_turn(
         client_turn_id: str | None, claim_token: str | None = None
@@ -30431,19 +30434,20 @@ async def run_bot(
         else:
             client_supplied_id = False
             typed_client_turn_id = f"webrtc-text:{uuid.uuid4().hex}"
+        typed_duplicate = threading.Event()
         try:
-            typed_turn_id, typed_inserted = await run_in_thread(
+            typed_turn_id = await run_in_thread(
                 WorkloadClass.REALTIME,
-                lambda: record_user_text(
-                    text,
-                    label,
-                    typed_dispatch_done,
-                    typed_row_stored,
-                    typed_client_turn_id,
-                    dedupe=client_supplied_id,
-                ),
+                record_user_text,
+                text,
+                label,
+                typed_dispatch_done,
+                typed_row_stored,
+                typed_client_turn_id,
+                dedupe=client_supplied_id,
+                duplicate=typed_duplicate,
             )
-            if not typed_inserted:
+            if typed_duplicate.is_set():
                 _count_app_message("text", "duplicate")
                 return
             accepted_at = time.monotonic()

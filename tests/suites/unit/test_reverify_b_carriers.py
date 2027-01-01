@@ -276,7 +276,7 @@ def test_field_ac10_probe_matches_capture_v62_lifecycle_listener() -> None:
         app_js,
         r'^document\.addEventListener\("visibilitychange", event => \{[\s\S]*?^\}\);',
     )
-    assert "disconnectConversationForHiddenPage" in lifecycle_visibility
+    assert "parkVoiceCaptureForHiddenPage" in lifecycle_visibility
     telemetry_visibility = _extract_statement(
         app_js,
         r'^document\.addEventListener\("visibilitychange", \(\) => \{[\s\S]*?^\}\);',
@@ -343,6 +343,18 @@ installProbeEnvironment();
 
 const hiddenCalls = [];
 globalThis.disconnectConversationForHiddenPage = (event) => { hiddenCalls.push(event.type); };
+globalThis.parkVoiceCaptureForHiddenPage = (event) => { hiddenCalls.push(event.type); };
+globalThis.backgroundCapturePermitted = () => false;
+globalThis.flushQueuedAudioTurns = () => {};
+globalThis.startBackgroundIdleMonitor = () => {};
+globalThis.stopBackgroundIdleMonitor = () => {};
+globalThis.backgroundIdleDeparted = false;
+globalThis.backgroundInterruptedLatchDraftId = null;
+globalThis.backgroundLockNoticePending = false;
+globalThis.backgroundMicInterrupted = false;
+globalThis.captureGraph = null;
+globalThis.pc = null;
+globalThis.Reconnect = { recovering: false };
 globalThis.telemetry = { flush: () => {} };
 globalThis.pendingDurableAudioTurns = new Map();
 globalThis.ensureUnsentAudioTurnDraftBubbles = () => {};
@@ -353,8 +365,12 @@ globalThis.peerConnectionId = null;
 globalThis.connectionAttempt = null;
 globalThis.openSessionId = null;
 globalThis.resumableSessionId = null;
-globalThis.captureRuntime = { cutoff: () => {} };
+globalThis.captureRuntime = { cutoff: () => {}, flushCheckpoints: () => {} };
 globalThis.audioTurnOutbox = new Map();
+globalThis.cancelConnectionAttempt = () => {};
+globalThis.playLiveReplies = () => {};
+globalThis.drainOwedArchivedReplies = () => Promise.resolve();
+globalThis.isHardLocked = () => false;
 
 // Register unrelated visibilitychange listeners + pagehide + freeze: none should count.
 vm.runInThisContext(listeners.telemetryVisibility);

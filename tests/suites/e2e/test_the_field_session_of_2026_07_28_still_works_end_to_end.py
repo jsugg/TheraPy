@@ -325,10 +325,12 @@ _FIELD_PROBE = r"""
     let installed = listener;
     if (this === document && type === "visibilitychange" && typeof listener === "function") {
       const source = Function.prototype.toString.call(listener);
-      // capture-v62 delegates `window.VoiceDock?.endGestureForLifecycle()` into
-      // `disconnectConversationForHiddenPage(event)`; keep the direct dock check
+      // capture-v62 delegates background hide parking into
+      // `parkVoiceCaptureForHiddenPage(event)` (and hard departure into
+      // `disconnectConversationForHiddenPage(event)`); keep the direct dock check
       // too so legacy listeners (or a duplicate dock listener) still register.
-      if (source.includes("disconnectConversationForHiddenPage")
+      if (source.includes("parkVoiceCaptureForHiddenPage")
+          || source.includes("disconnectConversationForHiddenPage")
           || /VoiceDock\??\.endGestureForLifecycle/.test(source)) {
         probe.lifecycleListenerAdds += 1;
         installed = function (...args) {

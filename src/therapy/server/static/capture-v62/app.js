@@ -6535,7 +6535,7 @@ function mountRebuildDock() {
   const held = coldDockContact(pendingLedgerPress, pendingLedgerPress?.contact);
   rebuildDock = CaptureV62.mountVoiceDock({
     handsFree: !pushToTalk, input: holdDockInput, held, onQuickTap: showHoldToTalkHint,
-    allowClickToRecord: true,
+    allowClickToRecord: false,
   });
   window.VoiceDock = bindVoiceDock(rebuildDock);
 }
@@ -8592,8 +8592,6 @@ function notifyOwnerLeftServer(ownerPeer, pendingTurnIds = [], sequence = connec
   }).catch(() => {});
 }
 
-let lastHardDepartOwnerLeftKey = null;
-
 function disconnectConversationForHiddenPage(event) {
   captureRuntime?.stopPosting();
   if (peerConnectionId || connectionAttempt || Reconnect.recovering) conversationInterruptedByHide = true;
@@ -8606,7 +8604,6 @@ function disconnectConversationForHiddenPage(event) {
   const sendingChannel = channel;
   const ownerPeer = peerConnectionId;
   const ownerSequence = connectionAttemptSequence;
-  const ownerLeftKey = `${ownerPeer ?? ""}:${ownerSequence}`;
   const deadline = performance.now() + AUDIO_TURN_ACK_DEADLINE_MS;
   const waitingForNativeCut = hasNativeReleasedTurn();
   // The synchronous release puts every already-delivered chunk and the closing
@@ -8630,9 +8627,7 @@ function disconnectConversationForHiddenPage(event) {
     }
     if (channel === sendingChannel) flushQueuedAudioTurns();
     const completedTurnIds = unacknowledgedCompletedTurnIds(sendingChannel);
-    if (lastHardDepartOwnerLeftKey !== ownerLeftKey) {
-      notifyOwnerLeftServer(ownerPeer, completedTurnIds, ownerSequence);
-    }
+    notifyOwnerLeftServer(ownerPeer, completedTurnIds, ownerSequence);
     const remaining = Math.max(deadline - performance.now(), 0);
     await Promise.all(completedTurnIds.map(turnId => waitForAudioTurnAcknowledgement(turnId, sendingChannel, remaining)));
     if (channel === sendingChannel && peerConnectionId === ownerPeer && connectionAttemptSequence === ownerSequence) {
@@ -8654,29 +8649,19 @@ function disconnectConversationForHiddenPage(event) {
   return hiddenPageDisconnect;
 }
 
-function hardDepartPage(event) {
-  // Send `owner_left=true` synchronously while the pagehide/freeze handler is still
-  // on the stack so BFCache or OS freeze cannot suspend before the keepalive POST fires.
-  const ownerPeer = peerConnectionId;
-  const ownerSequence = connectionAttemptSequence;
-  const ownerLeftKey = `${ownerPeer ?? ""}:${ownerSequence}`;
-  if (lastHardDepartOwnerLeftKey !== ownerLeftKey) {
-    lastHardDepartOwnerLeftKey = ownerLeftKey;
-    notifyOwnerLeftServer(ownerPeer, unacknowledgedCompletedTurnIds(channel), ownerSequence);
-  }
-  cancelConnectionAttempt();
-  // Start fallback writes while the pagehide/freeze handler is still on the stack.
+window.addEventListener("pagehide", event => {
+  // Start fallback writes while the pagehide handler is still on the stack.
   // The ACK wait's finalizer may never run once the page is frozen or killed.
   void disconnectConversationForHiddenPage(event);
+  cancelConnectionAttempt();
   captureRuntime?.cutoff({pagehide: true});
   for (const entry of audioTurnOutbox.values()) {
     if (entry.messages.at(-1)?.phase === "end") persistAudioTurn(entry.turnId);
   }
   void telemetry.flush();
-}
+});
 
-window.addEventListener("pagehide", hardDepartPage);
-document.addEventListener("freeze", hardDepartPage);
+document.addEventListener("freeze", event => { void disconnectConversationForHiddenPage(event); cancelConnectionAttempt(); captureRuntime?.cutoff(); void telemetry.flush(); });
 
 function requireCurrentConnectionAttempt(attempt) {
   if (connectionAttempt !== attempt || attempt.controller.signal.aborted) {
@@ -14318,7 +14303,7 @@ function parkVoiceCaptureForHiddenPage(event) {
   }
 }
 
-document.addEventListener("visibilitychange", (event) => {
+document.addEventListener("visibilitychange", event => {
   if (document.hidden) {
     if (!backgroundCapturePermitted()) {
       parkVoiceCaptureForHiddenPage(event);
