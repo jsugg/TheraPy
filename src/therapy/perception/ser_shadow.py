@@ -21,9 +21,16 @@ import numpy.typing as npt
 
 from therapy.perception.ser_adapter import (
     _status,  # pyright: ignore[reportPrivateUsage]
+    _validated_ok_scores,  # pyright: ignore[reportPrivateUsage]
 )
 from therapy.perception.ser_streaming import (
     _is_non_streaming_artifact_error,  # pyright: ignore[reportPrivateUsage]
+)
+from therapy.perception.ser_trajectory import (
+    LABEL_SET_8,
+    V181_PARAKEET_NAT_SHA256,
+    project_v181_operating_points,
+    summarize_v3_vocal_tone,
 )
 from therapy.perception.ser_wire import FIRST_HOP_BYTES, HOP_BYTES, RATE
 
@@ -116,6 +123,34 @@ def summarize_record(record: Mapping[str, object]) -> dict[str, object]:
             if bucket is not None:
                 phrase_trajectory.append(bucket)
 
+    vocal_tier: str | None = None
+    vocal_shift: str | None = None
+    vocal_phrase: str | None = None
+    if (
+        validated_status == "ok"
+        and record.get("schema_version") == "ser.utterance/v3"
+        and record.get("label_set_id") == LABEL_SET_8
+        and record.get("dimensions") is not None
+    ):
+        validated = _validated_ok_scores(record)
+        if validated is not None:
+            fields, _, _, valid_top, valid_scores = validated
+            summary = summarize_v3_vocal_tone(
+                valid_scores,
+                top_label=valid_top,
+                dimensions=cast(Mapping[str, float], fields["dimensions"]),
+                frames=cast(list[Mapping[str, object]] | None, fields.get("frames")),
+            )
+            vocal_tier = summary.tier
+            vocal_shift = summary.shift
+            vocal_phrase = summary.phrase
+
+    operating_point_shadow = (
+        project_v181_operating_points(record)
+        if validated_status in ("ok", "low_confidence")
+        else None
+    )
+
     return {
         "status": raw_status,
         "validated_status": validated_status,
@@ -127,6 +162,10 @@ def summarize_record(record: Mapping[str, object]) -> dict[str, object]:
         "withheld_confidence": withheld_conf,
         "phrase_count": len(phrase_trajectory),
         "phrase_trajectory": phrase_trajectory,
+        "vocal_tier": vocal_tier,
+        "vocal_shift": vocal_shift,
+        "vocal_phrase": vocal_phrase,
+        "operating_point_shadow": operating_point_shadow,
     }
 
 
@@ -535,16 +574,216 @@ def format_shadow_report(report: Mapping[str, object]) -> str:
     return "\n".join(lines)
 
 
+def _aggregate_operating_point_entries(
+    entries: Sequence[Mapping[str, object]],
+) -> dict[str, object]:
+    status_counts: Counter[str] = Counter()
+    label_counts: Counter[str] = Counter()
+    bucket_counts: Counter[str] = Counter()
+    tier_counts: Counter[str] = Counter()
+    shift_counts: Counter[str] = Counter()
+    ok_total = 0
+    low_conf_total = 0
+    approx_total = 0
+    for item in entries:
+        status = str(item["status"])
+        status_counts[status] += 1
+        if item.get("approx") is True:
+            approx_total += 1
+        if status == "low_confidence":
+            low_conf_total += 1
+        if status != "ok":
+            continue
+        ok_total += 1
+        top = item.get("top_label")
+        if isinstance(top, str):
+            label_counts[top] += 1
+            bucket = steady_bucket(top)
+            if bucket is not None:
+                bucket_counts[bucket] += 1
+        tier = item.get("tier")
+        if isinstance(tier, str):
+            tier_counts[tier] += 1
+        shift = item.get("shift")
+        if isinstance(shift, str):
+            shift_counts[shift] += 1
+    return {
+        "ok_turns": ok_total,
+        "low_confidence_turns": low_conf_total,
+        "approx_turns": approx_total,
+        "status_counts": dict(status_counts),
+        "label_counts": dict(label_counts),
+        "steady_bucket_counts": dict(bucket_counts),
+        "tier_counts": dict(tier_counts),
+        "shift_counts": dict(shift_counts),
+    }
+
+
+def _pairwise_operating_point_agreement(
+    nat_entries: Sequence[Mapping[str, object]],
+    other_entries: Sequence[Mapping[str, object]],
+) -> dict[str, object]:
+    both_ok = 0
+    raw_agree = 0
+    bucket_agree = 0
+    tier_agree = 0
+    for nat_item, other_item in zip(nat_entries, other_entries, strict=True):
+        if nat_item["status"] != "ok" or other_item["status"] != "ok":
+            continue
+        both_ok += 1
+        if nat_item.get("top_label") == other_item.get("top_label"):
+            raw_agree += 1
+        if steady_bucket(cast(str | None, nat_item.get("top_label"))) == steady_bucket(
+            cast(str | None, other_item.get("top_label"))
+        ):
+            bucket_agree += 1
+        if nat_item.get("tier") == other_item.get("tier"):
+            tier_agree += 1
+    return {
+        "both_ok_turns": both_ok,
+        "raw_label_rate": round(raw_agree / both_ok, 4) if both_ok else 0.0,
+        "steady_bucket_rate": round(bucket_agree / both_ok, 4) if both_ok else 0.0,
+        "tier_rate": round(tier_agree / both_ok, 4) if both_ok else 0.0,
+    }
+
+
+def replay_stored_operating_points(
+    db_path: Path,
+    *,
+    limit: int | None = None,
+) -> dict[str, object]:
+    """Replay stored v1.8.1 `nat` readings analytically onto `conv04` and `raw` (read-only)."""
+    uri = f"file:{db_path.resolve()}?mode=ro"
+    sql = (
+        "SELECT id, turn_id, record FROM turn_emotion_reading "
+        "WHERE model_sha256 = ? ORDER BY id ASC"
+    )
+    params: tuple[object, ...] = (V181_PARAKEET_NAT_SHA256,)
+    if limit is not None:
+        if limit < 1:
+            raise ValueError("limit must be >= 1")
+        sql += " LIMIT ?"
+        params = (V181_PARAKEET_NAT_SHA256, limit)
+
+    rows: list[tuple[object, object, object]] = []
+    with sqlite3.connect(uri, uri=True) as conn:
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'turn_emotion_reading'"
+        ).fetchone()
+        if exists is not None:
+            rows = conn.execute(sql, params).fetchall()
+
+    nat_entries: list[dict[str, object]] = []
+    conv04_entries: list[dict[str, object]] = []
+    raw_entries: list[dict[str, object]] = []
+    per_turn: list[dict[str, object]] = []
+
+    for reading_id, turn_id, raw_json in rows:
+        if not isinstance(raw_json, str):
+            continue
+        try:
+            decoded: object = json.loads(raw_json)
+        except ValueError:
+            continue
+        if not isinstance(decoded, Mapping):
+            continue
+        record = cast(Mapping[str, object], decoded)
+        summary = summarize_record(record)
+        shadow = summary.get("operating_point_shadow")
+        if not isinstance(shadow, Mapping):
+            continue
+        shadow_map = cast(Mapping[str, Mapping[str, object]], shadow)
+        nat_item: dict[str, object] = {
+            "status": summary["validated_status"],
+            "top_label": summary["top_label"],
+            "confidence": summary["confidence"],
+            "tier": summary["vocal_tier"],
+            "shift": summary["vocal_shift"],
+            "approx": False,
+        }
+        conv04_item = dict(shadow_map["conv04"])
+        raw_item = dict(shadow_map["raw"])
+        nat_entries.append(nat_item)
+        conv04_entries.append(conv04_item)
+        raw_entries.append(raw_item)
+        per_turn.append(
+            {
+                "reading_id": int(cast(int, reading_id)),
+                "turn_id": int(cast(int, turn_id)),
+                "phrase_count": summary["phrase_count"],
+                "nat": nat_item,
+                "conv04": conv04_item,
+                "raw": raw_item,
+            }
+        )
+
+    return {
+        "mode": "v181_analytical_operating_point_replay",
+        "model_sha256": V181_PARAKEET_NAT_SHA256,
+        "readings_evaluated": len(per_turn),
+        "nat": _aggregate_operating_point_entries(nat_entries),
+        "conv04": _aggregate_operating_point_entries(conv04_entries),
+        "raw": _aggregate_operating_point_entries(raw_entries),
+        "agreement": {
+            "nat_vs_conv04": _pairwise_operating_point_agreement(nat_entries, conv04_entries),
+            "nat_vs_raw": _pairwise_operating_point_agreement(nat_entries, raw_entries),
+        },
+        "turns": per_turn,
+    }
+
+
+def format_operating_point_replay_report(report: Mapping[str, object]) -> str:
+    """Render a compact Markdown table comparing live `nat` vs analytical `conv04` & `raw`."""
+    nat = cast(Mapping[str, object], report["nat"])
+    conv04 = cast(Mapping[str, object], report["conv04"])
+    raw = cast(Mapping[str, object], report["raw"])
+    agree = cast(Mapping[str, Mapping[str, object]], report["agreement"])
+    nat_conv04 = agree["nat_vs_conv04"]
+    nat_raw = agree["nat_vs_raw"]
+    lines = [
+        "# SER v1.8.1 Analytical Operating-Point Shadow Replay",
+        "",
+        f"- **Model SHA-256 (`nat`):** `{report['model_sha256']}`",
+        f"- **Readings evaluated:** `{report['readings_evaluated']}`",
+        "",
+        "| Metric | `nat` (live) | `conv04` (analytical) | `raw` (analytical) |",
+        "|---|---:|---:|---:|",
+        f"| `ok` turns | `{nat['ok_turns']}` | `{conv04['ok_turns']}` | `{raw['ok_turns']}` |",
+        f"| `low_confidence` turns | `{nat['low_confidence_turns']}` | `{conv04['low_confidence_turns']}` | `{raw['low_confidence_turns']}` |",
+        f"| `approx` projections | `{nat['approx_turns']}` | `{conv04['approx_turns']}` | `{raw['approx_turns']}` |",
+        f"| Vocal tiers | `{nat['tier_counts']}` | `{conv04['tier_counts']}` | `{raw['tier_counts']}` |",
+        f"| Phrase shifts | `{nat['shift_counts']}` | `{conv04['shift_counts']}` | `{raw['shift_counts']}` |",
+        f"| Raw labels | `{nat['label_counts']}` | `{conv04['label_counts']}` | `{raw['label_counts']}` |",
+        "",
+        (
+            f"- **Agreement (`nat` vs `conv04` on `{nat_conv04['both_ok_turns']}` `both_ok`):** "
+            f"tier `{nat_conv04['tier_rate']}`, steady-bucket `{nat_conv04['steady_bucket_rate']}`, "
+            f"raw `{nat_conv04['raw_label_rate']}`"
+        ),
+        (
+            f"- **Agreement (`nat` vs `raw` on `{nat_raw['both_ok_turns']}` `both_ok`):** "
+            f"tier `{nat_raw['tier_rate']}`, steady-bucket `{nat_raw['steady_bucket_rate']}`, "
+            f"raw `{nat_raw['raw_label_rate']}`"
+        ),
+    ]
+    return "\n".join(lines)
+
+
 def _main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Read-only staging shadow comparison of two SER .ser models."
+        description="Read-only staging shadow comparison of two SER .ser models or stored v1.8.1 replay."
     )
     parser.add_argument("--db", type=Path, required=True, help="Path to therapy-v2.db (opened read-only).")
+    parser.add_argument(
+        "--replay-operating-points",
+        action="store_true",
+        help="Analytically replay stored v1.8.1 nat readings onto conv04 and raw (0 ms, no audio).",
+    )
     parser.add_argument("--data-dir", type=Path, default=None, help="Base dir for relative audio_path rows.")
-    parser.add_argument("--baseline-model", type=Path, required=True, help="Baseline .ser artifact path.")
+    parser.add_argument("--baseline-model", type=Path, default=None, help="Baseline .ser artifact path.")
     parser.add_argument("--baseline-onnx-path", type=Path)
     parser.add_argument("--baseline-sha256", default=None, help="Optional expected SHA-256 for baseline.")
-    parser.add_argument("--candidate-model", type=Path, required=True, help="Candidate .ser artifact path.")
+    parser.add_argument("--candidate-model", type=Path, default=None, help="Candidate .ser artifact path.")
     parser.add_argument("--candidate-onnx-path", type=Path)
     parser.add_argument("--candidate-sha256", default=None, help="Optional expected SHA-256 for candidate.")
     parser.add_argument("--frame-mode", choices=("hop", "window", "phrase"), default="phrase")
@@ -553,9 +792,20 @@ def _main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--phrase-min-active-hops", type=int, default=4)
     parser.add_argument("--phrase-max-hops", type=int, default=20)
     parser.add_argument("--max-threads", type=int, default=2)
-    parser.add_argument("--limit", type=int, default=None, help="Max archived user turns to evaluate.")
+    parser.add_argument("--limit", type=int, default=None, help="Max archived user turns/readings to evaluate.")
     parser.add_argument("--json-out", type=Path, default=None, help="Optional path to write JSON report.")
     args = parser.parse_args(argv)
+
+    if args.replay_operating_points:
+        replay = replay_stored_operating_points(args.db, limit=args.limit)
+        if args.json_out is not None:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(json.dumps(replay, indent=2) + "\n", encoding="utf-8")
+        print(format_operating_point_replay_report(replay))
+        return 0
+
+    if args.baseline_model is None or args.candidate_model is None:
+        parser.error("--baseline-model and --candidate-model are required unless --replay-operating-points is set")
 
     cfg = ShadowStreamConfig(
         frame_mode=args.frame_mode,
