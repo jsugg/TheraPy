@@ -226,8 +226,11 @@ def test_ten_hides_and_returns_keep_one_dock(app: AppHarness, kind: str) -> None
     app.drive("connected")
     for cycle in range(10):
         _set_hidden(app, True)
+        assert app.page.evaluate("() => peerConnectionId !== null"), f"benign hide dropped peer, cycle {cycle}"
+        assert _listeners(app) == ONE_EACH, f"benign hidden, cycle {cycle}"
+        app.page.evaluate("() => window.dispatchEvent(new PageTransitionEvent('pagehide'))")
         app.page.wait_for_function("() => peerConnectionId === null", timeout=8000)
-        assert _listeners(app) == ONE_EACH, f"hidden, cycle {cycle}"
+        assert _listeners(app) == ONE_EACH, f"pagehide, cycle {cycle}"
         _set_hidden(app, False)
         _connected(app)
         assert _listeners(app) == ONE_EACH, f"visible again, cycle {cycle}"

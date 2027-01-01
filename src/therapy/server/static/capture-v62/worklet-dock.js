@@ -34,6 +34,9 @@
     endpoint: () => state.endpoint,
     setEndpoint,
     setHandsFree,
+    isLatched: () => ["latched", "stopping-latched", "stopping-latched-key"].includes(state.phase),
+    hasPhysicalContact: () => ["pending", "held", "pending-key", "held-key"].includes(state.phase),
+    endPhysicalHoldForHide,
     // The page's lifecycle is no longer read here. `app.js` owns the single
     // `visibilitychange` listener because it also decides when the recording is
     // released, and while both files listened, which of those two happened first
@@ -171,6 +174,25 @@
     clearGestureTimers();
     resetGesture();
     renderListening();
+  }
+
+  function endPhysicalHoldForHide() {
+    if (!elements.halo) return false;
+    if (["latched", "stopping-latched", "stopping-latched-key"].includes(state.phase) || state.handsFreeTurn) {
+      return false;
+    }
+    if (["held", "held-key"].includes(state.phase)) {
+      emitStop(false, true);
+      clearGestureTimers();
+      resetGesture();
+      renderListening();
+      return true;
+    }
+    if (["pending", "pending-key"].includes(state.phase)) {
+      cancelGesture();
+      return true;
+    }
+    return false;
   }
 
   function endGestureForLifecycle() {

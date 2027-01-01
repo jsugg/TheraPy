@@ -101,6 +101,8 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
   const METER_STALE_MS = 150;
   const CHECKPOINT_INTERVAL_MS = 2000;
   const FIRST_CHECKPOINT_DELAY_MS = 100;
+  const FLOOR_HEARTBEAT_S = 2.0;
+  const DEFAULT_MANUAL_SEGMENT_S = 540; // 9 min (< 600 s per-segment upload cap)
   // Hands-free onset runs on a 180 Hz high-passed copy, never on the recorded PCM. A turn opens
   // only after sustained voiced windows, louder and longer while a reply plays from the speaker.
   const SPEECH_HPF_HZ = 180;
@@ -192,11 +194,52 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
     return ranges;
   }
 
+  const segmentResamplers = new Map();
+
+  function resampleContinuous(id, inputPcm, nativeRate, {preview = false} = {}) {
+    if (nativeRate === CAPTURE_RATE) return inputPcm;
+    let resampler = segmentResamplers.get(id);
+    if (!resampler) {
+      resampler = new PcmResampler(nativeRate, CAPTURE_RATE);
+      segmentResamplers.set(id, resampler);
+    }
+    if (preview) {
+      // Non-destructive tail preview: preserves converter state across revised proposals
+      // or drafts without dropping withheld FIR samples until terminal settlement.
+      const slices = [];
+      for (let offset = 0; offset < inputPcm.length; offset += PCM_TRANSFER_SAMPLES) {
+        slices.push(inputPcm.subarray(offset, offset + PCM_TRANSFER_SAMPLES));
+      }
+      return resampler.previewTail(slices);
+    }
+    const chunks = [];
+    let total = 0;
+    for (let offset = 0; offset < inputPcm.length; offset += PCM_TRANSFER_SAMPLES) {
+      const piece = resampler.push(inputPcm.subarray(offset, offset + PCM_TRANSFER_SAMPLES));
+      if (piece.length) {
+        chunks.push(piece);
+        total += piece.length;
+      }
+    }
+    const out = new Int16Array(total);
+    let written = 0;
+    for (const piece of chunks) {
+      out.set(piece, written);
+      written += piece.length;
+    }
+    return out;
+  }
+
   function postEffect(effect) {
     const arrays = [];
-    if (effect.pcm && (effect.type === "publication" || effect.type === "draft" && !effect.missingPcm?.length)) {
+    if (effect.pcm && (effect.type === "publication" || effect.type === "segment-ready"
+      || effect.type === "draft" && !effect.missingPcm?.length)) {
       const nativeRate = effect.rate;
-      const pcm = normalizePcm(effect.pcm, nativeRate);
+      const pcm = effect.type === "segment-ready"
+        ? resampleContinuous(effect.id, effect.pcm, nativeRate, {preview: false})
+        : (effect.type === "publication" || effect.type === "draft") && effect.segmentCount > 0 && segmentResamplers.has(effect.id)
+          ? resampleContinuous(effect.id, effect.pcm, nativeRate, {preview: true})
+          : normalizePcm(effect.pcm, nativeRate);
       const replyMarks = effect.type === "publication"
         ? replyRangesFor(effect.source, effect.first, effect.end, nativeRate,
             effect.first - (effect.coldPrefixSamples ?? 0), 0, pcm.length)
@@ -247,6 +290,31 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
     deadlines.delete(id);
   }
 
+  let manualSegmentSeconds = DEFAULT_MANUAL_SEGMENT_S;
+  let segmentUploadEnabled = false;
+  const floorBeatSent = new Map();
+
+  function observeCaptureProgress(source) {
+    const progress = ledger.activeFloorProgress(source);
+    if (!progress) return;
+    const {id, rate, sampleOffset, latched} = progress;
+    const interval = Math.max(1, Math.round(FLOOR_HEARTBEAT_S * rate));
+    const prev = floorBeatSent.get(id);
+    if (prev === undefined ? sampleOffset > 0 : sampleOffset - prev >= interval) {
+      floorBeatSent.set(id, sampleOffset);
+      postEffect({type: "floor-heartbeat", id, sampleOffset, latched});
+    }
+    if (segmentUploadEnabled && latched && Number.isFinite(manualSegmentSeconds) && manualSegmentSeconds > 0) {
+      const segmentSamples = Math.max(1, Math.round(manualSegmentSeconds * rate));
+      const segment = ledger.rolloverLatched(source, segmentSamples);
+      if (segment) {
+        // Multi-segment recordings finalize via /voice-segments/, not single-turn WS v2.
+        streams.delete(id);
+        postEffect(segment);
+      }
+    }
+  }
+
   function advance(event) {
     if (STAGED_SETTLEMENTS.has(event.type) || event.type === "flush" && event.reason === "suspend") {
       const sources = event.id !== undefined ? [ledger.sourceForTurn(event.id)]
@@ -289,7 +357,8 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
         replySpans.delete(effect.source);
         clearRelayPendingForSource(effect.source);
       }
-      if (["sealed", "draft", "discarded", "overlap", "not-recorded"].includes(effect.type)) {
+      const terminalEffect = ["sealed", "draft", "discarded", "overlap", "not-recorded"].includes(effect.type);
+      if (terminalEffect) {
         for (const id of effect.ids ?? [effect.id]) {
           clearDeadline(id);
           clearTimeout(proposalDeadlines.get(id));
@@ -301,9 +370,17 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
           armedIds.delete(id);
           handsFreeIds.delete(id);
           tapIds.delete(id);
+          floorBeatSent.delete(id);
         }
       }
       postEffect(effect);
+      // Release continuous resampler state only AFTER postEffect has consumed it (e.g., for drafts).
+      if (terminalEffect) {
+        for (const id of effect.ids ?? [effect.id]) segmentResamplers.delete(id);
+      }
+    }
+    if (event.type === "read" && !effects.some(effect => effect.type === "fault")) {
+      observeCaptureProgress(event.source);
     }
     const pending = new Map(ledger.pendingErasures().map(e => [e.key, e]));
     for (const [key, timer] of erasureDeadlines) if (!pending.has(key)) {
@@ -1624,8 +1701,21 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
         checkpointsEnabled = true;
         return;
       }
+      if (event.type === "flush-checkpoints") {
+        if (checkpointsEnabled) {
+          for (const id of armedIds) {
+            clearTimeout(checkpoints.get(id));
+            checkpoints.delete(id);
+            advance({type: "checkpoint", id, atUs: nowUs()});
+          }
+        }
+        return;
+      }
       if (event.type === "meter-policy") {
         const wasHandsFree = handsFree;
+        if (Number.isFinite(event.segmentSeconds) && event.segmentSeconds > 0) {
+          manualSegmentSeconds = event.segmentSeconds;
+        }
         if (Number.isFinite(event.endpointMs)) endpointUs = event.endpointMs * 1000;
         if (Number.isFinite(event.endpointCapMs)) endpointCapUs = event.endpointCapMs * 1000;
         if (Object.hasOwn(event, "earlyCommitThreshold")) {
@@ -1654,6 +1744,10 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
         }
         if (handsFree && !wasHandsFree) vadFailed = false;
         if (handsFree) startVad();
+        return;
+      }
+      if (event.type === "segment-policy") {
+        segmentUploadEnabled = event.enabled === true;
         return;
       }
       if (event.type === "turn-check-result") {

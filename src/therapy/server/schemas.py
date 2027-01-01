@@ -496,3 +496,26 @@ class ClientTelemetryBatch(APIRequest):
         if isinstance(value, bool):
             raise ValueError("schema_version must be the integer 1")
         return value
+
+
+class VoiceSegmentFinalizeRequest(APIRequest):
+    """Finalize staged segments `0..total_segments-1` into one stitched voice turn."""
+
+    total_segments: int = Field(strict=True, ge=1, le=60)
+    segment_sha256s: list[str] = Field(min_length=1, max_length=60)
+    stitched_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    turn_id: str | None = Field(default=None, min_length=1, max_length=256)
+    persona: str | None = Field(default=None, min_length=1, max_length=64)
+    capture_mode: Literal["manual", "hands_free"] | None = "manual"
+    existing: StrictBool = False
+    client_session_epoch_id: str | None = Field(default=None, min_length=1, max_length=128)
+    onset_mono_ms: float | None = Field(default=None, ge=0.0)
+
+    @model_validator(mode="after")
+    def validate_segments(self) -> "VoiceSegmentFinalizeRequest":
+        if len(self.segment_sha256s) != self.total_segments:
+            raise ValueError("segment_sha256s count must equal total_segments")
+        for digest in self.segment_sha256s:
+            if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+                raise ValueError("segment_sha256s must contain lowercase hex sha256 digests")
+        return self

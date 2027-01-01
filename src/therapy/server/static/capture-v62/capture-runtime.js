@@ -84,6 +84,7 @@ export class CaptureRuntime {
   #captureOnset;
   #joined = false;
   #meterPolicy = null;
+  #segmentUploadEnabled = false;
   #checkTurn;
   #turnChecks = new Map();
   #breaker = {failures: 0, retryAt: 0, trial: false};
@@ -180,6 +181,19 @@ export class CaptureRuntime {
     }
   }
 
+  flushCheckpoints() {
+    for (const graph of this.#graphs) {
+      if (!graph.parked) graph.input({type: "flush-checkpoints"});
+    }
+  }
+
+  setSegmentUploadEnabled(enabled) {
+    this.#segmentUploadEnabled = enabled === true;
+    for (const graph of this.#graphs) {
+      if (!graph.parked) graph.input({type: "segment-policy", enabled: this.#segmentUploadEnabled});
+    }
+  }
+
   graph(options) {
     if (this.#closed) throw new Error("capture runtime closed");
     const graph = new CaptureGraph({...options, route: this.#route,
@@ -265,6 +279,7 @@ export class CaptureRuntime {
     });
     this.#graphs.add(graph);
     if (this.#meterPolicy) graph.input({type: "meter-policy", ...this.#meterPolicy});
+    if (this.#segmentUploadEnabled) graph.input({type: "segment-policy", enabled: true});
     return graph;
   }
 
@@ -422,6 +437,10 @@ export class CaptureRuntime {
 
   #effect(graph, effect, streamCapture) {
     switch (effect.type) {
+      case "segment-ready": {
+        this.#dispatch.cancelProvisional(effect.id);
+        break;
+      }
       case "publication": {
         const job = {graph, effect, streamCapture, intent: null};
         this.#jobs.set(effect.id, job);
@@ -441,7 +460,7 @@ export class CaptureRuntime {
           else graph.releaseCard(effect.id);
         }
         const ids = effect.ids ?? [effect.id];
-        if (kept && wasReleased({effect})) this.#handOver(ids);
+        if (kept && wasReleased({effect}) && !effect.segmentFault) this.#handOver(ids);
         else this.#omit(ids);
         break;
       }
@@ -545,10 +564,12 @@ export class CaptureRuntime {
     }
     const ordinal = this.#dispatch.ordinal(effect.id);
     if (!ordinal || !effect.session || !graph.canPublish(effect)) return;
-    const {id, owner, session, revision, rate, pcm, persona, accountId} = effect;
+    const {id, owner, session, revision, rate, pcm, persona, accountId, segmentCount} = effect;
+    if (segmentCount > 0) this.#dispatch.cancelProvisional(id);
     const onset = this.#dispatch.captureOnset(id);
     const captureMode = this.#dispatch.captureMode(id);
     const candidate = {id, owner, session, ordinal, revision, rate, pcm, persona, accountId, createdAt: effect.createdAt ?? Date.now(),
+      ...(segmentCount > 0 ? {segmentCount} : {}),
       ...(onset ? {onset} : {}), ...(captureMode ? {captureMode} : {})};
     const intent = this.#store.storageState === "never-opened"
       ? {...candidate, digest: await pcmDigest(pcm), memoryOnly: true}

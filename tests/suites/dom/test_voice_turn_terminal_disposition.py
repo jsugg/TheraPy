@@ -1459,7 +1459,7 @@ def test_pagehide_flushes_and_persists_a_stopping_turn(
 
 
 @pytest.mark.parametrize("kind", CAPTURE_KIND_PARAMS)
-@pytest.mark.parametrize("lifecycle_event", ["visibilitychange", "pagehide"])
+@pytest.mark.parametrize("lifecycle_event", ["freeze", "pagehide"])
 def test_owner_left_names_a_completed_turn_only_after_its_end_is_on_the_wire(
     app: AppHarness,
     lifecycle_event: str,
@@ -1525,18 +1525,8 @@ def test_owner_left_names_a_completed_turn_only_after_its_end_is_on_the_wire(
         }"""
     )
 
-    if lifecycle_event == "visibilitychange":
-        app.page.evaluate(
-            """() => {
-                Object.defineProperty(document, "hidden", {
-                    configurable: true, value: true,
-                });
-                Object.defineProperty(document, "visibilityState", {
-                    configurable: true, value: "hidden",
-                });
-                document.dispatchEvent(new Event("visibilitychange"));
-            }"""
-        )
+    if lifecycle_event == "freeze":
+        app.page.evaluate("() => document.dispatchEvent(new Event('freeze'))")
     else:
         app.page.evaluate("() => window.dispatchEvent(new Event('pagehide'))")
 
@@ -1561,7 +1551,7 @@ def test_owner_left_names_a_completed_turn_only_after_its_end_is_on_the_wire(
     ] == [turn_id]
 
 
-@pytest.mark.parametrize("lifecycle_event", ["visibilitychange", "pagehide"])
+@pytest.mark.parametrize("lifecycle_event", ["freeze", "pagehide"])
 def test_owner_left_without_a_completed_turn_names_no_pending_turn(
     app: AppHarness,
     lifecycle_event: str,
@@ -1589,18 +1579,8 @@ def test_owner_left_without_a_completed_turn_names_no_pending_turn(
         }"""
     )
 
-    if lifecycle_event == "visibilitychange":
-        app.page.evaluate(
-            """() => {
-                Object.defineProperty(document, "hidden", {
-                    configurable: true, value: true,
-                });
-                Object.defineProperty(document, "visibilityState", {
-                    configurable: true, value: "hidden",
-                });
-                document.dispatchEvent(new Event("visibilitychange"));
-            }"""
-        )
+    if lifecycle_event == "freeze":
+        app.page.evaluate("() => document.dispatchEvent(new Event('freeze'))")
     else:
         app.page.evaluate("() => window.dispatchEvent(new Event('pagehide'))")
 
@@ -1664,7 +1644,7 @@ def _hide_page(app: AppHarness) -> None:
             Object.defineProperty(document, "visibilityState", {
                 configurable: true, value: "hidden",
             });
-            document.dispatchEvent(new Event("visibilitychange"));
+            void disconnectConversationForHiddenPage(null);
         }""",
     )
 
@@ -1714,7 +1694,7 @@ def test_hidden_page_final_disconnect_reaches_server_with_peer_keepalive(
             Object.defineProperty(document, "visibilityState", {
                 configurable: true, value: "hidden",
             });
-            document.dispatchEvent(new Event("visibilitychange"));
+            window.dispatchEvent(new Event("pagehide"));
         }"""
     )
     app.receive(

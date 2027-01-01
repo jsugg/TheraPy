@@ -268,25 +268,34 @@ def test_refresh_after_unlock_follows_install_during_version_check(
     root = tmp_path / "static"
     styles = root / "styles.css"
     styles.write_text(styles.read_text() + "\n/* A third release. */\n")
-    origin.releases = origin.releases[0], build_shell_manifest(root, accounts_enabled=True)
+    latest = build_shell_manifest(root, accounts_enabled=True)
+
+    def publish_during_check() -> None:
+        origin.releases = origin.releases[0], latest
+
+    page.expose_function("publishDuringCheck", publish_during_check)  # pyright: ignore[reportUnknownMemberType]
     page.evaluate("""() => {
       const fetch = window.fetch;
       window.fetch = async (...args) => {
+        if (args[0] !== '/api/version') return fetch(...args);
+        await window.publishDuringCheck();
         const response = await fetch(...args);
-        if (args[0] === '/api/version') {
-          const registration = await navigator.serviceWorker.getRegistration();
-          const old = registration.waiting;
-          await registration.update();
-          while (!registration.waiting || registration.waiting === old)
-            await new Promise(resolve => setTimeout(resolve, 20));
-          await new Promise(resolve => setTimeout(resolve, 100));
-        }
+        await new Promise(resolve => { window.returnVersion = resolve; });
         return response;
       };
     }""")
+    registration = page.evaluate_handle("navigator.serviceWorker.ready")
+    previous = registration.evaluate_handle("r => r.waiting")
     page.locator(UPDATE + " .undo").click()
+    page.wait_for_function("() => !!window.returnVersion", timeout=5000)
+    registration.evaluate("r => r.update()")
+    page.wait_for_function(
+        "([r, old]) => r.waiting?.state === 'installed' && r.waiting !== old",
+        arg=[registration, previous], timeout=15000,
+    )
+    page.evaluate("window.returnVersion()")
     expect(page.locator('meta[name="therapy-shell-version"]')).to_have_attribute(
-        "content", origin.shell.cache_name, timeout=15000,
+        "content", latest.cache_name, timeout=15000,
     )
     page.wait_for_load_state("domcontentloaded")
     page.wait_for_function("TherapyAccountGate.settled")

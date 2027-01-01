@@ -539,11 +539,10 @@ class MetricsFrameAdapter(BaseObserver):
         elif isinstance(frame, TTSStoppedFrame) and source_component == "tts":
             self._tts_started_at = None
         elif isinstance(frame, ErrorFrame):
-            processor = getattr(frame, "processor", None)
-            error_component = self._component(type(processor).__name__)
-            if error_component == "unknown":
-                error_component = source_component
-            if error_component == "tts":
+            # An upstream error keeps its originating processor at every hop.
+            if frame.processor is not None and frame.processor is not data.source:
+                return
+            if source_component == "tts":
                 from therapy.observability.telemetry import record_metric
 
                 if self._tts_started_at is None:
@@ -587,13 +586,22 @@ class MetricsFrameAdapter(BaseObserver):
             )
             self._tts_audio_seconds = 0.0
             self._tts_processing_seconds = 0.0
-        if not isinstance(frame, MetricsFrame):
+        if not isinstance(frame, MetricsFrame) or data.direction is not FrameDirection.DOWNSTREAM:
             return
         from therapy.observability.telemetry import record_metric
 
         for item in frame.data:
-            processor = getattr(item, "processor", "") or ""
-            component = self._component(processor)
+            # Every forwarder pushes the same frame. Only the producer owns the sample.
+            if item.processor != data.source.name:
+                continue
+            # Pipecat's startup frame passes through the named services too.
+            if (
+                isinstance(item, (TTFBMetricsData, ProcessingMetricsData))
+                and item.value == 0.0
+                and item.model is None
+            ):
+                continue
+            component = self._component(item.processor)
             try:
                 if isinstance(item, TTFBMetricsData):
                     if component == "llm":
@@ -606,12 +614,7 @@ class MetricsFrameAdapter(BaseObserver):
                                 "outcome": "success",
                             },
                         )
-                    elif (
-                        component == "tts"
-                        and processor == data.source.name
-                        # Pipecat's startup seed has a zero value and no model.
-                        and (item.value != 0.0 or item.model is not None)
-                    ):
+                    elif component == "tts":
                         record_metric(
                             "therapy_tts_time_to_first_audio_seconds",
                             item.value,
@@ -622,9 +625,6 @@ class MetricsFrameAdapter(BaseObserver):
                     # cold/warm labeling); recording here double-counted.
                     pass
                 elif isinstance(item, LLMUsageMetricsData):
-                    # The observer sees each push as the same frame travels downstream.
-                    if processor != data.source.name or data.direction is not FrameDirection.DOWNSTREAM:
-                        continue
                     usage = item.value
                     input_tokens: int = getattr(usage, "prompt_tokens", 0) or 0
                     output_tokens: int = getattr(usage, "completion_tokens", 0) or 0

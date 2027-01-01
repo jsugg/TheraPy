@@ -31,6 +31,7 @@ from tests.suites.dom.ramp_microphone import (
     WAIT_MS,
     assert_whole_ramp,
     hold,
+    ramp_span,
     reconnect_mid_turn,
     route_stallable_worker,
     wait_for_phase,
@@ -286,6 +287,33 @@ def test_a_conversation_boundary_stops_a_draining_clone_in_its_own_task(
     )
     app.page.wait_for_timeout(500)
     _assert_each_clone_stopped_once(_state(app))
+
+
+@pytest.mark.parametrize("producer", CAPTURE_KIND_PARAMS)
+def test_switch_on_return_sends_the_released_turn_with_its_tail(
+    app: AppHarness, producer: str,
+) -> None:
+    app.answer_once("/api/voice/disconnect", {"ok": True})
+    app.page.add_init_script(_EXACT_RAMP_CONTEXT)
+    _held_and_released(
+        app, producer=producer, in_capture_context=producer == "worklet",
+        then="""
+          Object.defineProperty(document, "hidden", {configurable: true, value: false});
+          Object.defineProperty(document, "visibilityState", {configurable: true, value: "visible"});
+          document.dispatchEvent(new Event("visibilitychange"));
+          document.dispatchEvent(new Event("therapy:session-new"));
+          window.__drain.afterSwitch = window.__drain.clone.readyState;
+        """,
+    )
+    assert app.page.evaluate("() => window.__drain.afterSwitch") == "live"
+    app.page.wait_for_function("() => window.__rtc.peers.length > 1", timeout=WAIT_MS)
+    assert app.page.evaluate("() => window.__drain.effects.some(e => e.type === 'sealed')")
+    _assert_each_clone_stopped_once(_state(app))
+    [pcm] = wire_turns(app).values()
+    first, last, unbroken = ramp_span(pcm)
+    assert first == 1
+    assert unbroken
+    assert last > app.page.evaluate("() => window.__drain.releasedAt")
 
 
 # Needs the track processor: reads its microphone clone and the clone's drain (`captureGraph.kind` is asserted).
@@ -661,13 +689,21 @@ def test_a_new_microphone_mid_hold_is_never_read_for_the_old_ones_turn(
 
 
 def _render_drain(app: AppHarness, **kwargs: object) -> None:
+    # The outbox can remove an unreleased hold before the next animation frame.
+    observe_draft = """
+      captureRecoveryStore.subscribe(() => {
+        const drafts = captureRecoveryStore.items().filter(
+          ({durable, record}) => durable && record.effect.type === 'draft');
+        if (drafts.length) window.__drain.drafts = drafts.map(({record}) => record.effect);
+      });
+    """
     _held_and_released(
         app, producer="worklet", in_capture_context=True,
         stall_ms=cast("int", kwargs.get("stall_ms", 0)),
         then=cast("str", kwargs.get("then", "")),
         hide=cast("bool", kwargs.get("hide", True)),
         release=cast("bool", kwargs.get("release", True)),
-        on_hide=cast("str", kwargs.get("on_hide", "")),
+        on_hide=observe_draft + cast("str", kwargs.get("on_hide", "")),
     )
 
 
@@ -684,11 +720,9 @@ def _render_clone_stop(app: AppHarness) -> tuple[float, dict[str, object]]:
 
 
 def _worklet_retained_prefix(app: AppHarness) -> None:
-    app.page.wait_for_function("""() => captureRecoveryStore.items().some(
-        ({record}) => record.effect.type === 'draft')""", timeout=WAIT_MS)
-    [pcm] = cast("list[list[int]]", app.page.evaluate("""() => captureRecoveryStore.items()
-        .filter(({record}) => record.effect.type === 'draft')
-        .map(({record}) => Array.from(record.effect.pcm ?? record.effect.raw?.pcm ?? []))"""))
+    app.page.wait_for_function("() => window.__drain.drafts?.length", timeout=WAIT_MS)
+    [pcm] = cast("list[list[int]]", app.page.evaluate("""() => window.__drain.drafts
+        .map(effect => Array.from(effect.pcm ?? effect.raw?.pcm ?? []))"""))
     boundary = cast("int", app.page.evaluate("() => window.__drain.releasedAt"))
     first, last = assert_render_span(pcm)
     assert first == 1, (first, last, boundary)
@@ -780,6 +814,7 @@ def _pin_render_stop(
 def test_worklet_hidden_page_stops_the_released_clone_on_render_end(
     app: AppHarness, after_quanta: int,
 ) -> None:
+    app.page.add_init_script(_EXACT_RAMP_CONTEXT)
     if after_quanta == 13:
         app.page.add_init_script(RENDER_RELAY)
     _pin_render_stop(app, after_quanta)
@@ -827,6 +862,7 @@ def test_worklet_hidden_page_stops_the_released_clone_on_render_end(
 def test_worklet_hard_boundary_stops_the_draining_clone_in_its_task(
     app: AppHarness, boundary: str,
 ) -> None:
+    app.page.add_init_script(_EXACT_RAMP_CONTEXT)
     fire = (
         "window.dispatchEvent(new Event('pagehide'));"
         if boundary == "pagehide" else "document.dispatchEvent(new Event('freeze'));"
@@ -871,6 +907,7 @@ def test_worklet_draining_clone_stops_without_a_worker_reply(app: AppHarness) ->
 
 @WORKLET_ONLY
 def test_worklet_hidden_held_turn_stops_its_clone_and_keeps_the_prefix(app: AppHarness) -> None:
+    app.page.add_init_script(_EXACT_RAMP_CONTEXT)
     _render_drain(app, stall_ms=600, release=False)
     _worklet_retained_prefix(app)
     elapsed, state = _render_clone_stop(app)
@@ -879,6 +916,7 @@ def test_worklet_hidden_held_turn_stops_its_clone_and_keeps_the_prefix(app: AppH
 
 @WORKLET_ONLY
 def test_worklet_replacement_source_never_supplies_the_old_turn(app: AppHarness) -> None:
+    app.page.add_init_script(_EXACT_RAMP_CONTEXT)
     install_ledger_diag(app)
     open_worklet_ramp(app)
     connect_worklet_ramp(app)

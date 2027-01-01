@@ -240,6 +240,7 @@ from therapy.server.schemas import (
     TopicSuppressionRequest,
     TurnDisplayReceipt,
     TurnRequest,
+    VoiceSegmentFinalizeRequest,
 )
 from therapy.server.shell_manifest import (
     MANIFEST_HEADER,
@@ -405,6 +406,7 @@ _OFFER_PATH = "/api/offer"
 _CLIENT_TELEMETRY_PATH = "/api/telemetry/client"
 _VOICE_TURN_ROUTE = "/api/sessions/{session_id}/voice-turns/{turn_id}"
 _VOICE_TURN_PATH = re.compile(r"/api/sessions/[^/]+/voice-turns/[^/]+")
+_VOICE_SEGMENT_UPLOAD_PATH = re.compile(r"/api/sessions/[^/]+/voice-segments/[^/]+/[0-9]+")
 #: Ten minutes of audio over a slow phone uplink.
 _VOICE_TURN_DEADLINE_S = 600.0
 _UPLOAD_DEADLINE_SETTINGS = {
@@ -2067,7 +2069,7 @@ def _api_body_limit(path: str, scope: Scope | None = None) -> int:
     if path == _TURN_CHECK_PATH:
         content_type = Headers(scope=scope).get("content-type", "") if scope is not None else ""
         return _turn_check_body_limit(_turn_check_media_type(content_type))
-    if _VOICE_TURN_PATH.fullmatch(path):
+    if _VOICE_TURN_PATH.fullmatch(path) or _VOICE_SEGMENT_UPLOAD_PATH.fullmatch(path):
         return _OUTBOX_MAX_BYTES
     if path == _RESTORE_UPLOAD_PATH:
         return _RESTORE_MAX_BYTES + _MULTIPART_FRAMING_BYTES
@@ -2136,7 +2138,10 @@ class _ApiBodyBoundMiddleware:
         limit = _api_body_limit(path, scope)
         is_post = scope["method"] == "POST"
         is_restore = path == _RESTORE_UPLOAD_PATH
-        is_voice_turn = _VOICE_TURN_PATH.fullmatch(path) is not None
+        is_voice_turn = (
+            _VOICE_TURN_PATH.fullmatch(path) is not None
+            or _VOICE_SEGMENT_UPLOAD_PATH.fullmatch(path) is not None
+        )
         size_detail = _BODY_LIMIT_DETAILS.get(
             _VOICE_TURN_ROUTE if is_voice_turn else path, "Request body is too large"
         )
@@ -4115,6 +4120,171 @@ async def deliver_voice_turn(
             SessionId(intake.session_id), AccountId(account_id)
         )
     return {"status": "accepted", "session_id": intake.session_id}
+
+
+def _check_voice_upload_headers(request: Request) -> str | None:
+    expected_account = request.headers.get("X-Therapy-Account")
+    account = current_account.get()
+    if expected_account is not None and expected_account != (
+        account.account_id if account is not None else "local"
+    ):
+        raise HTTPException(status_code=403, detail="Recording belongs to a different account")
+    return request.headers.get("X-Therapy-Owner-Generation")
+
+
+@app.post("/api/sessions/{session_id}/voice-segments/{group_id}/finalize", status_code=202)
+async def finalize_voice_segments(
+    session_id: str,
+    group_id: str,
+    body: VoiceSegmentFinalizeRequest,
+    request: Request,
+) -> JSONResponse:
+    """Atomically stitch staged segments `0..total_segments-1` into one durable voice turn."""
+    from therapy.memory.store import (
+        SessionDeletedError,
+        VoiceIntakeCapacityError,
+        VoiceSegmentsMissingError,
+    )
+    from therapy.voice.workers.dispatch_state import AccountId, SessionId
+    from therapy.voice.workers.dispatcher import WorkerDispatcher
+
+    _require_no_destructive_operation()
+    expected_generation = _check_voice_upload_headers(request)
+    turn_id = body.turn_id or group_id
+
+    def finalize() -> "VoiceIntakeRecord":
+        with _destructive_freeze.writer() as admitted:
+            if not admitted:
+                _raise_destructive_operation()
+            store = _store()
+            if expected_generation is not None and expected_generation != store.transcript_generation():
+                raise HTTPException(status_code=412, detail="Recording belongs to an earlier archive")
+            if body.existing and not store.has_session(session_id):
+                raise HTTPException(status_code=404, detail="Conversation not stored yet")
+            record_capture_onset(
+                store, session_id, turn_id, body.client_session_epoch_id, body.onset_mono_ms
+            )
+            return store.finalize_voice_segments(
+                session_id,
+                group_id,
+                total_segments=body.total_segments,
+                segment_sha256s=body.segment_sha256s,
+                stitched_sha256=body.stitched_sha256,
+                client_turn_id=turn_id,
+                persona=body.persona,
+                capture_mode=body.capture_mode,
+                existing=body.existing,
+            )
+
+    account_id = _gateway_account()
+    try:
+        intake = await asyncio.to_thread(finalize)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Conversation not stored yet") from exc
+    except SessionDeletedError as exc:
+        raise HTTPException(status_code=410, detail="Session deleted") from exc
+    except VoiceIntakeCapacityError as exc:
+        raise HTTPException(status_code=507, detail="Voice storage is full") from exc
+    except VoiceSegmentsMissingError as exc:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": "Missing voice segments",
+                "missing_segments": list(exc.missing_segments),
+            },
+        )
+    except ValueError as exc:
+        conflict = "conflicts" in str(exc)
+        raise HTTPException(
+            status_code=409 if conflict else 422,
+            detail="Recording conflicts with accepted audio" if conflict else "Invalid recording",
+        ) from exc
+
+    gateway = _voice_gateway
+    if isinstance(gateway, WorkerDispatcher):
+        gateway.wake_intake_owner(SessionId(intake.session_id), AccountId(account_id))
+    return JSONResponse(
+        status_code=202,
+        content={
+            "status": "accepted",
+            "session_id": intake.session_id,
+            "turn_id": intake.client_turn_id,
+            "sample_count": intake.sample_count,
+            "sha256": intake.sha256,
+        },
+    )
+
+
+@app.post("/api/sessions/{session_id}/voice-segments/{group_id}/{segment_index}", status_code=202)
+async def stage_voice_segment(
+    session_id: str,
+    group_id: str,
+    segment_index: int,
+    request: Request,
+    existing: bool = False,
+) -> dict[str, object]:
+    """Stage one bounded PCM segment of an in-progress multi-segment recording."""
+    from therapy.memory.store import SessionDeletedError, VoiceIntakeCapacityError
+
+    _require_no_destructive_operation()
+    expected_generation = _check_voice_upload_headers(request)
+    pcm = await request.body()
+    if not pcm or len(pcm) % 2 or len(pcm) > _OUTBOX_MAX_BYTES:
+        raise HTTPException(status_code=422, detail="Invalid recording")
+
+    def stage() -> dict[str, object]:
+        with _destructive_freeze.writer() as admitted:
+            if not admitted:
+                _raise_destructive_operation()
+            store = _store()
+            if expected_generation is not None and expected_generation != store.transcript_generation():
+                raise HTTPException(status_code=412, detail="Recording belongs to an earlier archive")
+            return store.stage_voice_segment(
+                session_id,
+                group_id,
+                segment_index,
+                pcm,
+                _OUTBOX_RATE,
+                existing=existing,
+            )
+
+    try:
+        return await asyncio.to_thread(stage)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Conversation not stored yet") from exc
+    except SessionDeletedError as exc:
+        raise HTTPException(status_code=410, detail="Session deleted") from exc
+    except VoiceIntakeCapacityError as exc:
+        raise HTTPException(status_code=507, detail="Voice storage is full") from exc
+    except ValueError as exc:
+        conflict = "conflicts" in str(exc)
+        raise HTTPException(
+            status_code=409 if conflict else 422,
+            detail="Segment conflicts with staged audio" if conflict else "Invalid recording",
+        ) from exc
+
+
+@app.delete("/api/sessions/{session_id}/voice-segments/{group_id}")
+async def discard_voice_segments(
+    session_id: str,
+    group_id: str,
+    request: Request,
+) -> dict[str, bool]:
+    """Discard staged segments of a cancelled multi-segment recording."""
+    _require_no_destructive_operation()
+    _check_voice_upload_headers(request)
+
+    def discard() -> bool:
+        with _destructive_freeze.writer() as admitted:
+            if not admitted:
+                _raise_destructive_operation()
+            return _store().discard_voice_segments(session_id, group_id)
+
+    try:
+        discarded = await asyncio.to_thread(discard)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Invalid recording") from exc
+    return {"discarded": discarded}
 
 
 def _wake_stream_intake_owner(session_id: str) -> None:

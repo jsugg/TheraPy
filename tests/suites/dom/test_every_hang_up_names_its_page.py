@@ -37,6 +37,7 @@ def _hide(app: AppHarness) -> None:
                 configurable: true, value: "hidden",
             });
             document.dispatchEvent(new Event("visibilitychange"));
+            window.dispatchEvent(new Event("pagehide"));
         }"""
     )
 
