@@ -54,7 +54,7 @@ dependencies = [
 
 # Phase-gated dependencies — added when their phase lands (internal specification §9):
 [project.optional-dependencies]
-emotion = ["ser[medium-onnx] @ git+https://github.com/jsugg/ser.git@02ce6af1cb0948249b2a7014f8d78ca13160b48a"]  # v1.8.1 Parakeet DynINT8
+emotion = ["ser[medium-onnx] @ git+https://github.com/jsugg/ser.git@a1cc19352f26fb0e688e0b801bd733ee16d96b2b"]  # v1.8.1 Parakeet DynINT8
 parakeet = ["onnx-asr[hub]>=0.12.0"]
 
 [tool.hatch.metadata]
