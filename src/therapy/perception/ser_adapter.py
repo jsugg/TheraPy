@@ -37,6 +37,14 @@ from therapy.perception.ser_switch import emotion_enabled as emotion_enabled
 from therapy.perception.ser_switch import (
     emotion_prompt_notes_enabled as emotion_prompt_notes_enabled,
 )
+from therapy.perception.ser_trajectory import LABEL_SET_8 as LABEL_SET_8
+from therapy.perception.ser_trajectory import (
+    V181_PARAKEET_NAT_SHA256 as V181_PARAKEET_NAT_SHA256,
+)
+from therapy.perception.ser_trajectory import (
+    project_v181_operating_points as project_v181_operating_points,
+)
+from therapy.perception.ser_trajectory import summarize_v3_vocal_tone
 
 CHILD_SCRIPT = Path(__file__).with_name("ser_child.py")
 SAMPLE_RATE_HZ = 16_000
@@ -74,7 +82,6 @@ MAX_WAITING = 2
 
 #: SER's id for its eight labels ("labels:" + SHA-256 of their sorted JSON), and
 #: the words TheraPy uses for each. Nothing else SER returns reaches the model.
-LABEL_SET_8 = "labels:c6e1e67f97b725a52c927353a3b7fbd079e9219b6efc92cc495c98c416f3b718"
 _PHRASES: dict[str, dict[str, str]] = {
     LABEL_SET_8: {
         "angry": "angry",
@@ -210,8 +217,10 @@ def late_carryover_line(reading: Reading) -> str | None:
     )
 
 
-def _phrase(record: object) -> str | None:
-    """TheraPy's words and rounded probabilities for a usable ok record, or None."""
+def _validated_ok_scores(
+    record: object,
+) -> tuple[Mapping[str, object], str, Mapping[str, str], str, Mapping[str, float]] | None:
+    """Validate an ok record's label-set, top label, confidence, and probability vector."""
     if not isinstance(record, Mapping):
         return None
     fields = cast(Mapping[str, object], record)
@@ -234,6 +243,36 @@ def _phrase(record: object) -> str | None:
         cast(float, fields["confidence"]), highest, rel_tol=0.0, abs_tol=SCORE_TOLERANCE
     ):
         return None
+    return fields, label_set_id, phrases, label, scores
+
+
+def _phrase(record: object) -> str | None:
+    """TheraPy's vocal-tone phrase for a usable ok record, or None.
+
+    `ser.utterance/v3` records with `LABEL_SET_8` use the grouped-mass, VAD,
+    and within-turn phrase-trajectory summary so multi-phrase emotional shifts
+    and split negative mass are preserved without steady-turn ambiguity noise.
+    Legacy `ser.utterance/v2` records keep the original top-3 probability line.
+    """
+    validated = _validated_ok_scores(record)
+    if validated is None:
+        return None
+    fields, label_set_id, phrases, label, scores = validated
+    if fields.get("schema_version") == "ser.utterance/v3" and label_set_id == LABEL_SET_8:
+        if "dimensions" not in fields:
+            return None
+        dimensions = fields["dimensions"]
+        if not _dimensions(dimensions) or not _valid_frames(
+            fields.get("frames"), phrases, v3=True, dimensions=dimensions
+        ):
+            return None
+        if dimensions is not None:
+            return summarize_v3_vocal_tone(
+                scores,
+                top_label=label,
+                dimensions=cast(Mapping[str, float], dimensions),
+                frames=cast(list[Mapping[str, object]], fields["frames"]),
+            ).phrase
     ranked = sorted(scores.items(), key=lambda item: (-item[1], item[0] != label))
     named = [ranked[0], *(item for item in ranked[1:_NAMED_MAX] if item[1] >= _NAMED_FLOOR)]
     words = [
@@ -343,7 +382,7 @@ def _status(record: object) -> str:
     if status == "ok":
         confidence_floor = fields.get("confidence_floor")
         if (
-            phrases is None or withheld is not None or _phrase(fields) is None
+            phrases is None or withheld is not None or _validated_ok_scores(fields) is None
             or not _valid_frames(fields.get("frames"), phrases, v3=v3, dimensions=dimensions)
             or (v3 and not _uncertainty(fields["uncertainty"]))
             or (v3 and confidence_floor is not None and not _probability(confidence_floor))
@@ -849,6 +888,7 @@ class EmotionReadings:
                 self._terminal(job, status)
                 if status == "unavailable":
                     telemetry.record_metric("therapy_ser_shed_total", 1, {"reason": "sidecar_down"})
+                self._record_shadow_projections(reading)
             job.reading = reading
             if job.bound and not job.dropped:
                 self._jobs = {k: v for k, v in self._jobs.items() if v is not job}
@@ -876,6 +916,39 @@ class EmotionReadings:
         if not job.terminal:
             job.terminal = True
             telemetry.record_metric("therapy_ser_turns_total", 1, {"path": job.path, "status": status})
+
+    @staticmethod
+    def _record_shadow_projections(reading: Reading) -> None:
+        if reading.record is None or reading.status not in ("ok", "low_confidence"):
+            return
+        projections = project_v181_operating_points(reading.record)
+        if projections is None:
+            return
+        live_tier: str | None = None
+        if reading.status == "ok":
+            validated = _validated_ok_scores(reading.record)
+            if validated is not None:
+                fields, _, _, top_label, scores = validated
+                live_tier = summarize_v3_vocal_tone(
+                    scores,
+                    top_label=top_label,
+                    dimensions=cast(Mapping[str, float] | None, fields.get("dimensions")),
+                    frames=cast(list[Mapping[str, object]] | None, fields.get("frames")),
+                ).tier
+        for variant in ("conv04", "raw"):
+            projected = projections[variant]
+            proj_status = str(projected["status"])
+            if live_tier is None or proj_status != "ok":
+                agreement = "not_applicable"
+            elif projected["tier"] == live_tier:
+                agreement = "same_tier"
+            else:
+                agreement = "different_tier"
+            telemetry.record_metric(
+                "therapy_ser_shadow_projections_total",
+                1,
+                {"variant": variant, "status": proj_status, "agreement": agreement},
+            )
 
     def _discard(self, job: _Job, reason: str) -> None:
         self._terminal(job, "shed")

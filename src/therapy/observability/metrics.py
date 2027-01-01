@@ -561,6 +561,19 @@ INSTRUMENTS: tuple[InstrumentSpec, ...] = (
             ),
         },
     ),
+    # Zero-cost analytical operating-point shadow counts derived from live
+    # v1.8.1 `nat` readings without running a second model or exporting any
+    # emotion label or user content to the broad telemetry plane.
+    InstrumentSpec(
+        "therapy_ser_shadow_projections_total",
+        InstrumentKind.COUNTER,
+        "1",
+        {
+            "variant": ("conv04", "raw"),
+            "status": ("ok", "low_confidence"),
+            "agreement": ("same_tier", "different_tier", "not_applicable"),
+        },
+    ),
     InstrumentSpec(
         "therapy_ser_shed_total",
         InstrumentKind.COUNTER,
