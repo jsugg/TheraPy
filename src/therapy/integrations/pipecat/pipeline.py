@@ -192,6 +192,7 @@ from pipecat.services.kokoro.tts import KokoroTTSService, KokoroTTSSettings
 from pipecat.services.tts_service import TTSService
 from pipecat.services.whisper.stt import WhisperSTTService, WhisperSTTSettings
 from pipecat.transcriptions.language import Language
+from pipecat.transports.base_output import BaseOutputTransport
 from pipecat.transports.base_transport import TransportParams
 from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
 from pipecat.transports.smallwebrtc.transport import (
@@ -18234,6 +18235,7 @@ class _LiveAnswerPlayout:
     execution_id: str | None = None
     stream_id: str | None = None
     source_samples: int = 0
+    padding_samples: int = 0
     output_samples: int = 0
     output_rate: int = 0
     stop_frame_id: int | None = None
@@ -18397,6 +18399,7 @@ class AssistantVoiceArchiver(FrameProcessor):
         #: A reply handed on upstream whose transcript has not reached me yet.
         self._expected = False
         self._playout_generation: Callable[[], str] | None = None
+        self._playout_output: ref[BaseOutputTransport] | None = None
         #: Playouts indexed by `context.start_frame_id` so queued synthesis B never
         #: prematurely invalidates sounding reply A while A finishes on transport output.
         self._playouts: OrderedDict[int, _LiveAnswerPlayout] = OrderedDict()
@@ -18424,6 +18427,7 @@ class AssistantVoiceArchiver(FrameProcessor):
         self, output: FrameProcessor, generation: Callable[[], str],
     ) -> Callable[[], None]:
         self._playout_generation = generation
+        self._playout_output = ref(output) if isinstance(output, BaseOutputTransport) else None
         output.add_event_handler(  # pyright: ignore[reportUnknownMemberType]
             "on_after_push_frame", self._observe_transport_playout,
         )
@@ -18474,6 +18478,19 @@ class AssistantVoiceArchiver(FrameProcessor):
             await self._finish_playout(start_id, completed=False)
         else:
             live.source_samples += len(frame.audio) // 2
+
+    async def _flush_playout_tail(self, live: _LiveAnswerPlayout, stop: TTSStoppedFrame) -> None:
+        # Pipecat discards a partial output block on stop. Complete just that block
+        # downstream so the archive and the reported duration retain the original PCM.
+        output = self._playout_output() if self._playout_output else None
+        if output is None or output.sample_rate != live.sample_rate or not output.audio_chunk_size:
+            return
+        live.padding_samples = -live.source_samples % (output.audio_chunk_size // 2)
+        if live.padding_samples:
+            await self.push_frame(TTSAudioRawFrame(
+                audio=bytes(2 * live.padding_samples), sample_rate=live.sample_rate,
+                num_channels=1, context_id=stop.context_id,
+            ))
 
     async def _note_live_speaking(
         self, context: _SynthesisBuffer, frame: TTSAudioRawFrame
@@ -18599,7 +18616,7 @@ class AssistantVoiceArchiver(FrameProcessor):
             live is not None and start is not None
             and start.id == live.context.start_frame_id and not self._transport_tts_overlap
         )
-        self._observe_stream_playout(frame)
+        self._observe_stream_playout(frame, live if owns_output else None)
         if isinstance(frame, TTSStartedFrame):
             self._output_start_id = frame.id
             await self._say_who_is_heard()
@@ -18635,7 +18652,7 @@ class AssistantVoiceArchiver(FrameProcessor):
                 all_samples = (
                     stopped_live.output_samples > 0
                     and stopped_live.output_samples * stopped_live.sample_rate
-                    == stopped_live.source_samples * stopped_live.output_rate
+                    == (stopped_live.source_samples + stopped_live.padding_samples) * stopped_live.output_rate
                 )
                 await self._finish_playout(
                     stopped_live.context.start_frame_id,
@@ -18645,7 +18662,7 @@ class AssistantVoiceArchiver(FrameProcessor):
             self._transport_tts_start = None
             self._transport_tts_overlap = False
 
-    def _observe_stream_playout(self, frame: Frame) -> None:
+    def _observe_stream_playout(self, frame: Frame, live: _LiveAnswerPlayout | None = None) -> None:
         if isinstance(frame, TTSStartedFrame):
             self._playing_stream = (
                 None if frame.context_id is None else self._stream_contexts.get(frame.context_id)
@@ -18656,6 +18673,8 @@ class AssistantVoiceArchiver(FrameProcessor):
             return
         if isinstance(frame, TTSAudioRawFrame) and frame.audio and frame.sample_rate > 0:
             samples = len(frame.audio) // (2 * max(1, frame.num_channels))
+            if live is not None and live.padding_samples:
+                samples = min(samples, max(0, live.source_samples - live.output_samples))
             playing.played_samples += samples
             playing.segment_samples += samples
             playing.sample_rate = frame.sample_rate
@@ -19051,6 +19070,7 @@ class AssistantVoiceArchiver(FrameProcessor):
                     return
                 if (live := self._playouts.get(context.start_frame_id)) is not None:
                     live.stop_frame_id = frame.id
+                    await self._flush_playout_tail(live, frame)
                 execution = context.execution
                 if execution.stream_id is not None and execution.turn_id is None:
                     self._awaiting_bind[execution.execution_id] = (context, direction)

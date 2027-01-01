@@ -939,19 +939,28 @@ def test_archiver_attaches_a_spoken_reply_to_its_turn(
         for frame, _ in pushed
         if isinstance(frame, (TTSStartedFrame, TTSAudioRawFrame, TTSStoppedFrame))
     ] == [TTSStartedFrame, TTSAudioRawFrame, TTSAudioRawFrame, TTSStoppedFrame]
-@pytest.mark.parametrize(
-    "stop", ["clean", "dropped", "partial_tail", "interrupted", "cancelled", "source_timeout", "truncated"],
-)
-def test_live_playout_reports_only_pcm_flushed_to_webrtc(
-    stop: str, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Run the actual output media sender and observe its app messages and PCM."""
-    pcm = b"\x01\x02" * (960 + (1 if stop == "partial_tail" else 0))
+
+
+@dataclass
+class LivePlayout:
+    messages: list[dict[str, object]]
+    received: bytes
+    archived: list[tuple[bytes, int]]
+    events: list[str]
+    ended_before_teardown: bool
+    stream_samples: int | None
+
+
+def run_live_playout(pcm: bytes, stop: str) -> LivePlayout:
+    archived: list[tuple[bytes, int]] = []
+
+    def persist(_turn: int, _claim: str | None, audio: bytes, rate: int) -> bool:
+        archived.append((audio, rate))
+        return True
+
     received = bytearray()
     events: list[str] = []
     ended_before_teardown = False
-    if stop == "source_timeout":
-        monkeypatch.setattr("pipecat.transports.base_output.BOT_VAD_STOP_FALLBACK_SECS", 0.05)
 
     class Client(_InMemorySmallWebRTCClient):
         async def send_message(self, frame: OutputTransportMessageUrgentFrame) -> None:
@@ -962,7 +971,7 @@ def test_live_playout_reports_only_pcm_flushed_to_webrtc(
         async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
             if isinstance(frame, TTSAudioRawFrame):
                 events.append("audio")
-                if stop == "dropped":
+                if stop == "dropped" or (stop == "last_dropped" and len(received) + len(frame.audio) >= len(pcm)):
                     return False
                 received.extend(frame.audio)
             return True
@@ -972,7 +981,7 @@ def test_live_playout_reports_only_pcm_flushed_to_webrtc(
         cast("SmallWebRTCClient", client),
         TransportParams(audio_out_enabled=True, audio_out_sample_rate=24_000),
     )
-    archiver = AssistantVoiceArchiver(persist=lambda _turn_id, _claim, _audio, _rate: True)
+    archiver = AssistantVoiceArchiver(persist=persist)
     archiver.bind_live_playout(output, lambda: "original")
 
     async def scenario() -> None:
@@ -988,16 +997,19 @@ def test_live_playout_reports_only_pcm_flushed_to_webrtc(
                 _assistant_transcript(),
                 pipeline._SynthesisExecutionFrame(  # pyright: ignore[reportPrivateUsage]
                     turn_id=7, claim_token=None, execution_id="execution-7",
+                    stream_id="stream-7" if stop == "streamed" else None,
                 ),
                 TTSStartedFrame(context_id="live"),
-                _tts_audio(pcm, context_id="live"),
+                _tts_audio(pcm[:330], context_id="live"),
+                _tts_audio(pcm[330:], context_id="live"),
             ])
 
             async def wait_for_event(event: str) -> None:
                 while event not in events:
                     await asyncio.sleep(0.005)
 
-            await asyncio.wait_for(wait_for_event("audio"), timeout=2)
+            if len(pcm) >= 1920:
+                await asyncio.wait_for(wait_for_event("audio"), timeout=2)
             if stop == "interrupted":
                 await worker.queue_frame(InterruptionFrame())
             elif stop == "cancelled":
@@ -1023,17 +1035,51 @@ def test_live_playout_reports_only_pcm_flushed_to_webrtc(
                 await running
 
     asyncio.run(scenario())
+    stream = archiver._stream_playouts.get("execution-7")  # pyright: ignore[reportPrivateUsage]
+    return LivePlayout(
+        client.messages, bytes(received), archived, events, ended_before_teardown,
+        stream.played_samples if stream else None,
+    )
+
+
+@pytest.mark.parametrize(
+    "stop", [
+        "clean", "dropped", "partial_tail", "one_word", "last_dropped", "sub_chunk", "streamed",
+        "interrupted", "cancelled", "source_timeout", "truncated",
+    ],
+)
+def test_live_playout_reports_only_pcm_flushed_to_webrtc(
+    stop: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Run the actual output media sender and observe its app messages and PCM."""
+    # The one-word staging reply lasted 661 ms, between two 40 ms writes.
+    samples = {
+        "partial_tail": 961, "one_word": 15_872, "last_dropped": 15_872,
+        "sub_chunk": 400, "streamed": 15_872,
+    }.get(stop, 960)
+    pcm = np.arange(1, samples + 1, dtype="<i2").tobytes()
+    if stop == "source_timeout":
+        monkeypatch.setattr("pipecat.transports.base_output.BOT_VAD_STOP_FALLBACK_SECS", 0.05)
+    result = run_live_playout(pcm, stop)
     identity = {
         "type": "answer_playout", "session_id": "session-1",
         "answer_turn_id": 7, "owner_generation": "original",
     }
-    assert [m for m in client.messages if m.get("type") == "answer_playout"] == [
+    if stop == "streamed":
+        identity.update(stream_id="stream-7", execution_id="execution-7")
+        assert result.stream_samples == samples
+    complete = stop in {"clean", "partial_tail", "one_word", "sub_chunk", "streamed"}
+    if complete or stop == "last_dropped":
+        assert result.archived == [(pcm, 24_000)]
+    padded = pcm + bytes(-len(pcm) % 1920)
+    expected = {"dropped": b"", "last_dropped": padded[:-1920]}.get(stop, padded)
+    assert result.received == expected
+    assert [m for m in result.messages if m.get("type") == "answer_playout"] == [
         {**identity, "phase": "start"},
-        {**identity, "phase": "end", "completed": stop == "clean", "audio_ms": 40},
+        {**identity, "phase": "end", "completed": complete, "audio_ms": round(samples / 24)},
     ]
-    assert ended_before_teardown
-    assert events == ["start", "audio", "end"]
-    assert bytes(received) == (b"" if stop == "dropped" else pcm[:1920])
+    assert result.ended_before_teardown
+    assert result.events == ["start", *(["audio"] * (len(padded) // 1920)), "end"]
 
 
 def test_archiver_completion_keeps_the_archived_execution_identity(

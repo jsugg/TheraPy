@@ -2,6 +2,7 @@
   const probe = window.__replyProbe = {
     edges: [],
     peaks: {},
+    voicedSeconds: {},
     starts: [],
     sampleTrace: [],
     deferPreparation: false,
@@ -161,6 +162,10 @@
       peak = Math.max(peak, Math.abs(samples[index]));
     }
     probe.peaks[record.id] = Math.max(probe.peaks[record.id] || 0, peak);
+    if (peak >= SILENCE_THRESHOLD) {
+      probe.voicedSeconds[record.id] = (probe.voicedSeconds[record.id] || 0) +
+        (samples.length - first) / record.sampleRate;
+    }
     const observation = record.observation;
     if (observation && decoded) updatePosition(record, observation, decoded);
     if (observation && first < samples.length) {
@@ -220,7 +225,8 @@
       outputChannelCount: [2],
     });
     const record = {
-      id, element, coded: !element.srcObject, fromFrame: frameNow(), observation: null,
+      id, element, coded: !element.srcObject, observation: null,
+      fromFrame: Math.ceil(source.context.currentTime * source.context.sampleRate), sampleRate: source.context.sampleRate,
       silent: false, stopPosition: null, stopSegment: 0,
       sourceFrames: 0, window: new Float32Array(CODE.windowFrames), windowCount: 0, cursor: 0,
       misdecodes: 0, decodedBlocks: 0, straddles: 0, minMargin: Infinity,
@@ -232,7 +238,7 @@
     source.connect(output).connect(source.context.destination);
   }
   probe.watch = watch;
-  probe.observeBufferedReply = () => {
+  probe.observeBufferedReply = (id = 77, duration = 4) => {
     const decodeAudioData = AudioContext.prototype.decodeAudioData;
     const installed = new WeakSet();
     AudioContext.prototype.decodeAudioData = async function (...args) {
@@ -246,10 +252,10 @@
     };
     const start = AudioBufferSourceNode.prototype.start;
     AudioBufferSourceNode.prototype.start = function (...args) {
-      if (installed.has(this.context) && this.buffer?.duration === 4) {
+      if (installed.has(this.context) && Math.abs(this.buffer?.duration - duration) < 0.001) {
         this.disconnect();
-        watch(this, 77);
-        probe.starts.push({id: 77, at: args[1] || 0});
+        watch(this, id);
+        probe.starts.push({id, at: args[1] || 0});
       }
       return start.apply(this, args);
     };
@@ -457,7 +463,7 @@
       watch(document.getElementById("bot-audio"), id);
     }
   };
-  probe.prepareRtp = async () => {
+  probe.prepareRtp = async (pcm = null) => {
     if (gate) return;
     rtpContext = new AudioContext();
     void rtpContext.resume();
@@ -493,7 +499,15 @@
     window.__rtc.latest().ontrack(event);
     await ready;
     watch(audio, 0);
-    rtpGain.gain.value = 1;
+    if (pcm) {
+      const clip = rtpContext.createBufferSource();
+      clip.buffer = rtpContext.createBuffer(1, pcm.length, 24000);
+      clip.buffer.copyToChannel(Float32Array.from(pcm), 0);
+      clip.connect(destination);
+      probe.playClip = () => clip.start();
+    } else {
+      rtpGain.gain.value = 1;
+    }
   };
   probe.diagnostics = () => ({
     peaks: probe.peaks,

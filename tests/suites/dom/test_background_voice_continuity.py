@@ -1244,3 +1244,73 @@ def test_seeking_buffered_reply_to_end_waits_for_explicit_replay(app: AppHarness
     button.click()
     app.page.wait_for_function("() => __replyProbe.starts.length === 2", timeout=3000)
     assert app.page.evaluate("() => __replyProbe.starts[1]") == {"id": 77, "at": 0}
+
+
+@pytest.mark.ac1_native_rtc
+@pytest.mark.realtime_audio
+@pytest.mark.parametrize("live", [True, False])
+@pytest.mark.parametrize("android", [False, True])
+def test_hidden_one_word_answer_is_heard_once_across_rtp_and_archive(
+    app: AppHarness, live: bool, android: bool,
+) -> None:
+    """Feed the real transport's PCM and completion decision into the hidden client."""
+    import io
+    import wave
+    from concurrent.futures import ThreadPoolExecutor
+
+    import numpy as np
+
+    from tests.suites.integration.test_pipecat_voice_archiver import run_live_playout
+
+    pcm = (10000 * np.sin(2 * np.pi * 440 * np.arange(15_872) / 24_000)).astype("<i2").tobytes()
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        result = worker.submit(run_live_playout, pcm, "one_word" if live else "dropped").result()
+    [(saved, rate)] = result.archived
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav:
+        wav.setparams((1, 2, rate, 0, "NONE", ""))
+        wav.writeframes(saved)
+    page = app.page
+    page.add_script_tag(path=str(Path(__file__).with_name("reply_playback_fixture.js")))
+    session = _live_conversation(app)
+    page.evaluate("""async pcm => {
+        await __replyProbe.ready;
+        await __replyProbe.prepareRtp(pcm);
+        const receiver = __replyProbe.rtpPeers[1];
+        __rtc.latest().getStats = receiver.getStats.bind(receiver);
+    }""", (np.frombuffer(result.received or bytes(len(pcm)), dtype="<i2") / 32768).tolist())
+    page.locator("#text-toggle").click()
+    if android:
+        page.evaluate("""() => {
+            Object.defineProperty(navigator, "userAgent", {value: "Android Chrome/124.0"});
+            __replyProbe.observeBufferedReply(7, 15872 / 24000);
+        }""")
+    page.locator("#text").fill("Name a colour")
+    page.locator("#send").click()
+    cid = next(m["client_turn_id"] for m in app.sent() if m.get("type") == "user_text")
+    question = dict(id=6, session_id=session, role="user", text="Name a colour", client_turn_id=cid, modality="text")
+    reply = dict(id=7, session_id=session, role="assistant", text="Azul.", answers_turn_id=6, has_audio=True)
+    app.receive({"type": "transcript", "owner_generation": "gen-1", **question})
+    page.route("**/api/sessions/test-session/turns/7/audio",
+               lambda route: route.fulfill(content_type="audio/wav", body=buf.getvalue()))
+    page.route(re.compile(r"/api/sessions/test-session(?:\?.*)?$"), lambda route: route.fulfill(json={
+        "turns": [question, reply], "cursor": "next", "owner_generation": "gen-1", "voice_intakes": [],
+    }))
+    _set_hidden(app, True)
+    start, end = [m for m in result.messages if m["type"] == "answer_playout"]
+    app.receive({**start, "session_id": session, "owner_generation": "gen-1"})
+    page.evaluate("() => __replyProbe.playClip()")
+    page.wait_for_timeout(680)  # Seventeen 40 ms writes.
+    app.receive({**end, "session_id": session, "owner_generation": "gen-1"})
+    page.wait_for_function("() => messageForTurn('test-session', 7)?.dataset.audioUrl", timeout=8000)
+    page.wait_for_timeout(1000)
+    assert page.evaluate("() => document.hidden")
+    seconds = page.evaluate("() => __replyProbe.voicedSeconds")
+    source = "0" if live else "7"
+    assert set(seconds) == {source}, seconds
+    assert abs(seconds[source] - len(saved) / (2 * rate)) < 0.08, seconds
+    _set_hidden(app, False)
+    app.receive({"type": "transcript", "owner_generation": "gen-1", **reply})
+    page.wait_for_timeout(800)
+    assert page.evaluate("() => __replyProbe.voicedSeconds") == seconds
+    assert page.evaluate("() => __replyProbe.starts.map(e => e.id)") == ([] if live else [7])
