@@ -18,10 +18,12 @@ import hashlib
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 
 import pytest
 from fastapi.testclient import TestClient
 
+from tests.utils.type_contracts import HttpTestClient
 from therapy.accounts.catalog import Catalog
 from therapy.inference.types import DecodedUtterance
 from therapy.integrations.pipecat.pipeline import (
@@ -29,8 +31,8 @@ from therapy.integrations.pipecat.pipeline import (
     HeldTurnBuffer,
     MultilingualWhisperSTTService,
     UserFloorLease,
-    _BindSynthesisTurnFrame,
-    _SynthesisExecutionFrame,
+    _BindSynthesisTurnFrame,  # pyright: ignore[reportPrivateUsage]
+    _SynthesisExecutionFrame,  # pyright: ignore[reportPrivateUsage]
 )
 from therapy.memory.store import (
     MemoryStore,
@@ -256,15 +258,19 @@ def test_streamed_tts_archiver_emits_and_binds_answer_playout_including_pre_bind
 
     async def _run() -> list[dict[str, object]]:
         emitted: list[dict[str, object]] = []
-        archiver = AssistantVoiceArchiver(persist=lambda *_args: True)
+
+        def _persist(*_args: object) -> bool:
+            return True
+
+        archiver = AssistantVoiceArchiver(persist=_persist)
 
         async def _capture_push(frame: object, direction: FrameDirection = FrameDirection.DOWNSTREAM) -> None:
             del direction
             if isinstance(frame, OutputTransportMessageUrgentFrame):
                 emitted.append(dict(frame.message))
 
-        archiver.push_frame = _capture_push  # type: ignore[method-assign]
-        archiver._playout_generation = lambda: "gen-1"  # type: ignore[attr-defined]
+        archiver.push_frame = _capture_push
+        archiver._playout_generation = lambda: "gen-1"  # pyright: ignore[reportPrivateUsage]
 
         # 1) Streamed reply finishes transport playout BEFORE _BindSynthesisTurnFrame arrives.
         execution = _SynthesisExecutionFrame(
@@ -280,18 +286,18 @@ def test_streamed_tts_archiver_emits_and_binds_answer_playout_including_pre_bind
         audio.context_id = "ctx-1"
         stopped = TTSStoppedFrame(context_id="ctx-1")
         bot_stopped = BotStoppedSpeakingFrame()
-        bot_stopped.broadcast_sibling_id = "sib-1"
+        bot_stopped.broadcast_sibling_id = 1
 
         await archiver.process_frame(started, FrameDirection.DOWNSTREAM)
         await archiver.process_frame(audio, FrameDirection.DOWNSTREAM)
         await archiver.process_frame(stopped, FrameDirection.DOWNSTREAM)
 
         # Simulate output transport observing start, audio, BotStopped, TTSStopped.
-        await archiver._observe_transport_playout(archiver, started)
+        await archiver._observe_transport_playout(archiver, started)  # pyright: ignore[reportPrivateUsage]
         assert archiver.playout_in_progress is True
-        await archiver._observe_transport_playout(archiver, audio)
-        await archiver._observe_transport_playout(archiver, bot_stopped)
-        await archiver._observe_transport_playout(archiver, stopped)
+        await archiver._observe_transport_playout(archiver, audio)  # pyright: ignore[reportPrivateUsage]
+        await archiver._observe_transport_playout(archiver, bot_stopped)  # pyright: ignore[reportPrivateUsage]
+        await archiver._observe_transport_playout(archiver, stopped)  # pyright: ignore[reportPrivateUsage]
         assert archiver.playout_in_progress is False
 
         # End emits immediately at the true transport boundary (even pre-bind),
@@ -330,8 +336,12 @@ def test_decode_audio_windows_recordings_at_pause_valleys_and_renews_claims() ->
     seen_chunks: list[bytes] = []
     seen_languages: list[str | None] = []
     renewals: list[tuple[str | None, str | None]] = []
-    stt._on_decode_started = lambda turn_id, claim: renewals.append((turn_id, claim))
-    stt._decode_dependencies = {}
+
+    def _record_renewal(turn_id: str | None, claim: str | None) -> None:
+        renewals.append((turn_id, claim))
+
+    stt._on_decode_started = _record_renewal  # pyright: ignore[reportPrivateUsage]
+    stt._decode_dependencies = {}  # pyright: ignore[reportPrivateUsage]
 
     async def _fake_single(
         pcm_int16: bytes,
@@ -360,19 +370,19 @@ def test_decode_audio_windows_recordings_at_pause_valleys_and_renews_claims() ->
             recognizer="whisper",
         )
 
-    stt._decode_audio_single = _fake_single  # type: ignore[method-assign]
+    stt._decode_audio_single = _fake_single  # pyright: ignore[reportPrivateUsage]
     # Build 11 minutes of loud audio with an explicit 1s silence valley at 290s (10s before 5m mark).
     loud = b"\x00\x20" * 16_000  # 1s loud
     quiet = b"\x00\x00" * 16_000  # 1s silence
     eleven_minutes = loud * 290 + quiet + loud * 369
     result = asyncio.run(
-        stt._decode_audio(eleven_minutes, None, 0.6, remote=True, claim="c1", turn_id="t-long")
+        stt._decode_audio(eleven_minutes, None, 0.6, remote=True, claim="c1", turn_id="t-long")  # pyright: ignore[reportPrivateUsage]
     )
     assert b"".join(seen_chunks) == eleven_minutes
     assert len(seen_chunks) == 3
     # First cut lands inside the 290s..291s silence valley, not mid-speech at 300s!
     assert 290 * 32_000 <= len(seen_chunks[0]) <= 291 * 32_000
-    assert all(len(chunk) <= stt._STT_WINDOW_BYTES for chunk in seen_chunks)
+    assert all(len(chunk) <= stt._STT_WINDOW_BYTES for chunk in seen_chunks)  # pyright: ignore[reportPrivateUsage]
     # Auto-language is never forced from window 0 onto later windows.
     assert seen_languages == [None, None, None]
     # Claim ownership is renewed on every subsequent window!
@@ -412,9 +422,9 @@ def test_decode_audio_windows_recordings_at_pause_valleys_and_renews_claims() ->
             recognizer="whisper",
         )
 
-    stt._decode_audio_single = _fake_redecode  # type: ignore[method-assign]
+    stt._decode_audio_single = _fake_redecode  # pyright: ignore[reportPrivateUsage]
     asyncio.run(
-        stt._decode_audio(
+        stt._decode_audio(  # pyright: ignore[reportPrivateUsage]
             eleven_minutes, None, 0.6, remote=True, claim="c2", language="es",
             turn_id=None, billing_turn_id="t-bill", redecode=True,
         )
@@ -435,15 +445,19 @@ def test_queued_second_synthesis_does_not_abort_first_sounding_playout() -> None
 
     async def _run() -> list[dict[str, object]]:
         emitted: list[dict[str, object]] = []
-        archiver = AssistantVoiceArchiver(persist=lambda *_args: True)
+
+        def _persist(*_args: object) -> bool:
+            return True
+
+        archiver = AssistantVoiceArchiver(persist=_persist)
 
         async def _capture_push(frame: object, direction: FrameDirection = FrameDirection.DOWNSTREAM) -> None:
             del direction
             if isinstance(frame, OutputTransportMessageUrgentFrame):
                 emitted.append(dict(frame.message))
 
-        archiver.push_frame = _capture_push  # type: ignore[method-assign]
-        archiver._playout_generation = lambda: "gen-1"  # type: ignore[attr-defined]
+        archiver.push_frame = _capture_push
+        archiver._playout_generation = lambda: "gen-1"  # pyright: ignore[reportPrivateUsage]
 
         # Reply A starts synthesis and transport output.
         exec_a = _SynthesisExecutionFrame(
@@ -458,15 +472,15 @@ def test_queued_second_synthesis_does_not_abort_first_sounding_playout() -> None
         audio_a.context_id = "ctx-a"
         stop_a = TTSStoppedFrame(context_id="ctx-a")
         bot_stop_a = BotStoppedSpeakingFrame()
-        bot_stop_a.broadcast_sibling_id = "sib-a"
+        bot_stop_a.broadcast_sibling_id = 2
 
         await archiver.process_frame(start_a, FrameDirection.DOWNSTREAM)
         await archiver.process_frame(audio_a, FrameDirection.DOWNSTREAM)
         await archiver.process_frame(stop_a, FrameDirection.DOWNSTREAM)
 
         # Transport starts playing A, while synthesis B already begins chunk 0 upstream!
-        await archiver._observe_transport_playout(archiver, start_a)
-        await archiver._observe_transport_playout(archiver, audio_a)
+        await archiver._observe_transport_playout(archiver, start_a)  # pyright: ignore[reportPrivateUsage]
+        await archiver._observe_transport_playout(archiver, audio_a)  # pyright: ignore[reportPrivateUsage]
 
         await archiver.process_frame(exec_b, FrameDirection.DOWNSTREAM)
         start_b = TTSStartedFrame(context_id="ctx-b")
@@ -476,8 +490,8 @@ def test_queued_second_synthesis_does_not_abort_first_sounding_playout() -> None
         await archiver.process_frame(audio_b, FrameDirection.DOWNSTREAM)
 
         # A must NOT have been aborted by B's start; when A completes on transport, A ends completed=True!
-        await archiver._observe_transport_playout(archiver, bot_stop_a)
-        await archiver._observe_transport_playout(archiver, stop_a)
+        await archiver._observe_transport_playout(archiver, bot_stop_a)  # pyright: ignore[reportPrivateUsage]
+        await archiver._observe_transport_playout(archiver, stop_a)  # pyright: ignore[reportPrivateUsage]
         return [m for m in emitted if m.get("type") == "answer_playout"]
 
     playouts = asyncio.run(_run())
@@ -523,7 +537,7 @@ def test_voice_segments_http_routes_roundtrip(
     monkeypatch.setattr(server_app, "_store", lambda: store)
     monkeypatch.setattr(server_app, "_voice_gateway", None)
 
-    client = TestClient(server_app.app)
+    client = cast(HttpTestClient, TestClient(server_app.app))
     session_id = uuid.uuid4().hex
     group_id = f"http-{uuid.uuid4().hex}"
     seg0 = b"\x11\x00" * 1600
