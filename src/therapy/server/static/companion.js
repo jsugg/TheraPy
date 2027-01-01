@@ -1739,7 +1739,6 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
             wasIntended: selection.intendedToPlay, finishedButton: selection.button,
           });
         };
-        if (this.offset >= this.duration) this.offset = 0;
         source.start(0, this.offset);
         state.activePlayButton = selection.button;
         setPlayButton(selection.button, true);
@@ -1788,6 +1787,9 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     if (window.TherapyAccountGate?.isHardLocked?.()) return Promise.resolve(false);
     state.pendingReboundEnd = null;
     const resolvedUrl = new URL(url, document.baseURI).href;
+    silenceLiveReply();
+    if (state.speaking) interruptLiveSpeaking();
+    else endLiveSpeaking();
     const buffered = state.playbackSelection?.buffered;
     if (buffered && buffered.currentSrc === resolvedUrl) {
       if (buffered.paused) return buffered.play();
@@ -1796,9 +1798,6 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     }
     if (buffered) cancelQueuedPlayback({anySession: true, force: true});
     const audio = sharedPlaybackAudio();
-    silenceLiveReply();
-    if (state.speaking) interruptLiveSpeaking();
-    else endLiveSpeaking();
     if (!audio.paused && !audio.ended && state.playbackSelection?.button === button && audio.src === resolvedUrl) {
       state.playbackSelection.intendedToPlay = false;
       audio.pause();
@@ -1974,8 +1973,14 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
       buffered.pause();
       buffered.offset = resolveSeekSeconds(buffered.duration, target);
       buffered.completeFromStart = buffered.offset === 0;
-      buffered.ended = false;
+      buffered.ended = buffered.offset >= buffered.duration;
       window.VoiceWave?.paintProgress?.(button, buffered.offset / buffered.duration);
+      if (buffered.ended) {
+        finalizeEndedPlayback(buffered, buffered.selection, {
+          wasIntended: false, finishedButton: button, skipped: true,
+        });
+        return Promise.resolve(false);
+      }
       return playing ? buffered.play() : Promise.resolve(false);
     }
     if (buffered) cancelQueuedPlayback({anySession: true, force: true});
@@ -2366,7 +2371,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     return { readyState, networkState, currentTime, seeking, duration, paused, error: audio.error?.code };
   }
 
-  function finalizeEndedPlayback(audio, selection, { wasIntended, finishedButton, previousWasVisible } = {}) {
+  function finalizeEndedPlayback(audio, selection, { wasIntended, finishedButton, previousWasVisible, skipped } = {}) {
     if (selection) {
       selection.intendedToPlay = false;
       delete selection.endedWhileScrubbing;
@@ -2387,6 +2392,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
         sessionId: selection?.sessionId ?? null,
         turnId: endedTurnId,
         audible: endedAudible,
+        skipped,
       },
     }));
     if (!selection || !wasIntended || selection.url !== audio.currentSrc) return;

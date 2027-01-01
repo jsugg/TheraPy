@@ -3322,11 +3322,13 @@ function notifyHiddenLandingWaiters() {
 }
 
 document.addEventListener("therapy:archived-playback-ended", (event) => {
-  const { sessionId, turnId, audible } = event.detail || {};
+  const { sessionId, turnId, audible, skipped } = event.detail || {};
   currentlyPlayingArchivedKey = null;
-  if (audible && sessionId && turnId) {
+  if ((audible || skipped) && sessionId && turnId) {
     const key = playoutTurnKey(sessionId, activeTranscriptGeneration || "", turnId);
-    if (key) {
+    if (key && skipped) {
+      rememberBounded(userSuppressedReplyKeys, key);
+    } else if (key) {
       rememberBounded(archivedAudibleStarted, key);
       rememberBounded(archivedAudibleCompleted, key);
       queuedArchivedReplyKeys.delete(key);

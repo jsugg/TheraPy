@@ -13,6 +13,8 @@ Three exchanges failed on the installed staging app with app lock and Push enabl
 | `test_android_release_and_immediate_hide_keep_one_audio_session` | On both capture paths, retain the existing Android audio session through release and return, disable the manual input, detach the sender and stop the track on lock. |
 | `test_hidden_delayed_reply_is_heard_without_a_data_channel_landing` | Return the words first and the audio on a later read. Switch back mid-reply, deliver the late peer event and hide again. Decode all 40 positions in order with a single start, including when Android leaves media playback pending. |
 | `test_android_buffered_reply_obeys_playback_controls` | Check rendered output stops on mute, pause and lock. Resume from the paused position. A lock during download prevents a late start. |
+| `test_resuming_buffered_reply_silences_the_new_live_answer` | Let a live answer interrupt the saved one. Resume the saved answer and verify only that voice continues, with the live answer's position preserved. |
+| `test_seeking_buffered_reply_to_end_waits_for_explicit_replay` | Press End during playback and while paused. A late transcript or media resume must leave the answer silent without crediting a full listen. Tap replay to start at zero. |
 | `test_delayed_hidden_reply_cannot_follow_the_owner_to_another_view` | A lock, conversation switch or transcript restore ends the lookup, even when the same row numbers reappear. |
 
 Chrome 124 on the Android emulator left both URL and blob media elements at zero while Settings was in front. The URL player reported `paused=false` but rendered no blocks. A separate fetch and Web Audio decode of the same four-second WAV reached the end while hidden.

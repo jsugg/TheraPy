@@ -1131,8 +1131,7 @@ def test_delayed_hidden_reply_cannot_follow_the_owner_to_another_view(app: AppHa
     assert plays == []
 
 
-@pytest.mark.parametrize("action", ["mute", "lock", "pause-and-resume", "lock-during-fetch"])
-def test_android_buffered_reply_obeys_playback_controls(app: AppHarness, action: str) -> None:
+def _start_hidden_android_reply(app: AppHarness, *, hold_fetch: bool = False) -> None:
     app.page.add_init_script(path=str(Path(__file__).with_name("reply_playback_fixture.js")))
     app.reopen()
     session = _live_conversation(app)
@@ -1147,7 +1146,7 @@ def test_android_buffered_reply_obeys_playback_controls(app: AppHarness, action:
     app.page.locator("#send").click()
     cid = next(m["client_turn_id"] for m in app.sent() if m.get("type") == "user_text")
     app.page.route("**/turns/77/audio", lambda route: route.fulfill(content_type="audio/wav", body=reply_wav()))
-    if action == "lock-during-fetch":
+    if hold_fetch:
         app.page.evaluate("""() => {
             const send = window.fetch;
             window.fetch = async (...args) => {
@@ -1159,11 +1158,16 @@ def test_android_buffered_reply_obeys_playback_controls(app: AppHarness, action:
     _set_hidden(app, True)
     app.receive({"type": "transcript", "session_id": session, "owner_generation": "gen-1", "role": "assistant",
                  "id": 77, "has_audio": True, "reply_to_voice_turn_ids": [cid], "text": "Answer"})
-    if action == "lock-during-fetch":
+    if hold_fetch:
         app.page.wait_for_function("() => !!window.finishFetch", timeout=5000)
         assert not app.page.evaluate("() => Companion.isPlayingArchivedAudibly()")
     else:
         app.page.wait_for_function("() => __replyProbe.decodeTrace.at(-1)?.[10] >= 400", timeout=5000)
+
+
+@pytest.mark.parametrize("action", ["mute", "lock", "pause-and-resume", "lock-during-fetch"])
+def test_android_buffered_reply_obeys_playback_controls(app: AppHarness, action: str) -> None:
+    _start_hidden_android_reply(app, hold_fetch=action == "lock-during-fetch")
     if action == "mute":
         app.page.evaluate("() => document.getElementById('speaker').click()")
     elif action == "pause-and-resume":
@@ -1189,3 +1193,54 @@ def test_android_buffered_reply_obeys_playback_controls(app: AppHarness, action:
         starts = app.page.evaluate("() => __replyProbe.starts")
         assert len(starts) == 2
         assert 0.39 <= starts[1]["at"] < 1
+
+
+def test_resuming_buffered_reply_silences_the_new_live_answer(app: AppHarness) -> None:
+    _start_hidden_android_reply(app)
+    _set_hidden(app, False)
+    app.page.evaluate("""async () => {
+        const ctx = new AudioContext();
+        const tone = ctx.createOscillator();
+        const downlink = ctx.createMediaStreamDestination();
+        tone.connect(downlink);
+        tone.start();
+        await ctx.resume();
+        botAudio.srcObject = downlink.stream;
+        await botAudio.play();
+    }""")
+    app.receive({"type": "transcript", "session_id": "test-session", "owner_generation": "gen-1",
+                 "role": "assistant", "id": 78, "has_audio": True, "text": "Next reply"})
+    app.receive({"type": "reply_speaking", "phase": "sounding", "session_id": "test-session",
+                 "owner_generation": "gen-1", "execution_id": "reply-78", "id": 78})
+    app.receive({"type": "presence", "state": "speaking"})
+    app.page.wait_for_function("() => !Companion.isPlayingArchived() && !botAudio.paused && !botAudio.muted",
+                               timeout=4000)
+    live = app.page.locator('.msg[data-turn-id="78"] .play-button')
+    assert app.page.evaluate("() => Companion.hasActiveLiveSpeaking()")
+    app.page.locator('.msg[data-turn-id="77"] .play-button').click()
+    app.page.wait_for_function("() => __replyProbe.starts.length === 2", timeout=3000)
+    assert app.page.evaluate("() => botAudio.muted && Companion.isPlayingArchivedAudibly()")
+    assert live.get_attribute("data-resume-at") is not None
+    assert app.page.evaluate("() => __replyProbe.starts[1].at > 0")
+
+
+@pytest.mark.parametrize("paused", [False, True])
+def test_seeking_buffered_reply_to_end_waits_for_explicit_replay(app: AppHarness, paused: bool) -> None:
+    _start_hidden_android_reply(app)
+    _set_hidden(app, False)
+    reply = app.page.locator('.msg[data-turn-id="77"]')
+    button = reply.locator(".play-button")
+    if paused:
+        button.click()
+    reply.locator(".wave-bars").press("End")
+    cid = next(m["client_turn_id"] for m in app.sent() if m.get("type") == "user_text")
+    app.receive({"type": "transcript", "session_id": "test-session", "owner_generation": "gen-1",
+                 "role": "assistant", "id": 77, "has_audio": True, "reply_to_voice_turn_ids": [cid], "text": "Answer"})
+    app.page.wait_for_timeout(200)
+    assert not app.page.evaluate("() => Companion.isPlayingArchived()")
+    assert app.page.evaluate("() => __replyProbe.starts") == [{"id": 77, "at": 0}]
+    assert not app.page.evaluate("() => ends.some(e => e.audible)")
+    assert not app.page.evaluate("() => Companion.resumePlayback()")
+    button.click()
+    app.page.wait_for_function("() => __replyProbe.starts.length === 2", timeout=3000)
+    assert app.page.evaluate("() => __replyProbe.starts[1]") == {"id": 77, "at": 0}
