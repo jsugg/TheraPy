@@ -388,10 +388,7 @@ def _strip_json_fence(raw: str, *, unterminated_error: str) -> str:
     match = _FENCE_RE.match(text)
     if match is None:
         raise _MalformedJSON(unterminated_error)
-    inner = match.group(1).strip()
-    if "```" in inner:
-        raise _MalformedJSON(unterminated_error)
-    return inner
+    return match.group(1).strip()
 
 
 def _unwrap_json_array(

@@ -10,7 +10,10 @@ from typing import cast
 
 import pytest
 
+from tests.suites.integration.test_context_relevance import CrowdedEmbedder
 from therapy.knowledge import distill
+from therapy.knowledge.context import ContextAssembler
+from therapy.knowledge.relevance import RecallCue
 from therapy.knowledge.schema import (
     EXPERIENTIAL_NODE_TYPES,
     compatible_resolution_types,
@@ -150,6 +153,91 @@ def test_thought_record_resolves_cross_type_onto_existing_preference_and_respect
 
 
 @pytest.mark.parametrize(
+    ("question", "expected"),
+    [
+        ("O que você lembra sobre descanso na nossa última conversa?", True),
+        ("O que você lembra sobre descanso?", True),
+        ("O que você lembra de mim?", False),
+    ],
+    ids=["previous-session", "translated", "overview"],
+)
+def test_preference_merged_into_thought_record_recall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, question: str, expected: bool
+) -> None:
+    monkeypatch.setenv("THERAPY_DISTILL_RESOLVE_CLAIMS", "1")
+    store = MemoryStore(tmp_path)
+    model = UserModel(tmp_path)
+    statement = "The user believes rest must be earned."
+    first = "Sinto que sempre preciso merecer descanso."
+    s1, t1 = _make_session(store, [first], language="pt")
+    record_id = model.upsert_node(
+        "thought_record",
+        statement,
+        session_id=s1,
+        quotes=[{"text": first, "language": "pt", "turn_id": _as_int(t1[0]["id"])}],
+    )
+    assert record_id is not None
+    store.end_session(s1)
+
+    second = "Só consigo aceitar descanso depois de terminar tudo."
+    s2, _ = _make_session(store, [second], language="pt")
+
+    async def extract(_t: str, _o: list[str]) -> list[distill.RawCandidate]:
+        return [
+            {
+                "kind": "node",
+                "type": "preference",
+                "statement": "The user feels rest must be earned by finishing work first.",
+                "quotes": [{"text": second}],
+            }
+        ]
+
+    async def resolve(items: Sequence[Mapping[str, object]]) -> dict[int, dict[str, object]]:
+        (item,) = items
+        return {_as_int(item["index"]): {"matches": [record_id], "opposites": []}}
+
+    merged = asyncio.run(
+        distill.distill_session(model, store.session_turns(s2), s2, extractor=extract, resolver=resolve)
+    )
+    assert merged.promoted_nodes == [record_id]
+    (node,) = model.nodes(include_evidence=False)
+    assert node["id"] == record_id
+    assert node["type"] == "thought_record"
+    assert node["n_auditable_sessions"] == 2
+    assert node.get("latest_source_session_id") == s2
+    store.end_session(s2)
+
+    app = ContextAssembler(model, store, embedder=CrowdedEmbedder())
+    sid, _ = _make_session(store, [question], language="pt")
+    result = app.assemble(question, sid, require_stored_session=True)
+    assert (statement in (result["note"] or "")) is expected
+    assert [n["id"] for n in result["graph"]["walk_nodes"]] == ([record_id] if expected else [])
+
+
+@pytest.mark.parametrize("guard", ["boundary", "never_initiate", "user_edited"])
+def test_source_matches_excludes_guarded_claims(tmp_path: Path, guard: str) -> None:
+    store = MemoryStore(tmp_path)
+    model = UserModel(tmp_path)
+    quote = "Sinto que sempre preciso merecer descanso."
+    sid, turns = _make_session(store, [quote], language="pt")
+    node_id = model.upsert_node(
+        "boundary" if guard == "boundary" else "thought_record",
+        "The user believes rest must be earned.",
+        session_id=sid,
+        never_initiate=guard == "never_initiate",
+        quotes=[{"text": quote, "language": "pt", "turn_id": _as_int(turns[0]["id"])}],
+    )
+    assert node_id is not None
+    if guard == "user_edited":
+        assert model.edit_node(node_id, statement="The user takes regular breaks.")
+    store.end_session(sid)
+    app = ContextAssembler(model, store, embedder=CrowdedEmbedder())
+    cue = RecallCue.from_turn("O que você lembra sobre descanso?")
+    nodes = model.nodes(include_evidence=False)
+    assert app._source_matches(cue, nodes, []) == set()  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize(
     ("source", "rendered"),
     [
         ("Maybe I feel overwhelmed by work.", "The user may feel overwhelmed by work."),
@@ -194,28 +282,47 @@ def test_possible_qualifier_still_rejects_dropped_tentativeness_and_month_may() 
 
 
 @pytest.mark.parametrize(
-    "raw",
+    ("raw", "count"),
     [
-        "```json []```",
-        "```[]```",
-        "```json\n[]```",
-        "```json []\n```",
-        "\ufeff[]",
-        '\ufeff```json\n[{"kind":"node","type":"pattern","statement":"The user skips lunch.","quotes":["skip lunch"]}]\n```',
-        '```json [{"kind":"node","type":"pattern","statement":"The user skips lunch.","quotes":["skip lunch"]}]```',
-        '{"candidates": [{"kind":"node","type":"pattern","statement":"The user skips lunch.","quotes":["skip lunch"]}]}',
-        '```json\n{"claims": [{"kind":"node","type":"pattern","statement":"The user skips lunch.","quotes":["skip lunch"]}]}\n```',
-        '{"observations": []}',
-        '{"items": []}',
+        ("```json []```", 0),
+        ("```[]```", 0),
+        ("```json\n[]```", 0),
+        ("```json []\n```", 0),
+        ("\ufeff[]", 0),
+        ('\ufeff```json\n[{"kind":"node","type":"pattern","statement":"The user skips lunch.","quotes":["skip lunch"]}]\n```', 1),
+        ('```json [{"kind":"node","type":"pattern","statement":"The user skips lunch.","quotes":["skip lunch"]}]```', 1),
+        ('{"candidates": [{"kind":"node","type":"pattern","statement":"The user skips lunch.","quotes":["skip lunch"]}]}', 1),
+        ('```json\n{"claims": [{"kind":"node","type":"pattern","statement":"The user skips lunch.","quotes":["skip lunch"]}]}\n```', 1),
+        ('{"observations": []}', 0),
+        ('{"items": []}', 0),
     ],
 )
 def test_parse_candidates_accepts_compact_fences_bom_and_container_wrappers(
-    raw: str,
+    raw: str, count: int,
 ) -> None:
     parsed = distill.parse_candidates(raw)
-    assert isinstance(parsed, list)
+    assert parsed == [
+        {"kind": "node", "type": "pattern", "statement": "The user skips lunch.", "quotes": ["skip lunch"]}
+    ] * count
     validated = distill.validate_candidates(parsed)
-    assert all(item["kind"] == "node" for item in validated)
+    assert [(item["kind"], item["statement"], item["raw_quotes"]) for item in validated] == [
+        ("node", "The user skips lunch.", ["skip lunch"])
+    ] * count
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["array", "candidates"])
+def test_fenced_candidates_preserve_literal_backticks(wrapped: bool) -> None:
+    quote = "Code fences like ``` make reviews confusing."
+    candidate = {
+        "kind": "node", "type": "pattern", "statement": "The user finds code fences confusing.",
+        "quotes": [quote],
+    }
+    body = json.dumps({"candidates": [candidate]} if wrapped else [candidate])
+    parsed = distill.parse_candidates(f"```json\n{body}\n```")
+    assert parsed == [candidate]
+    (validated,) = distill.validate_candidates(parsed)
+    assert validated["statement"] == candidate["statement"]
+    assert validated["raw_quotes"] == [quote]
 
 
 @pytest.mark.parametrize(
@@ -230,6 +337,7 @@ def test_parse_candidates_accepts_compact_fences_bom_and_container_wrappers(
         "```",
         "```json\n```",
         "```json\n[]\n```\n```json\n[]\n```",
+        "```json\n```json\n[]\n```\n```",
         "```json\n[]\n```\nNote: nothing else.",
         '{"candidates": "not-a-list"}',
         '{"candidates": [1, 2]}',
@@ -261,6 +369,12 @@ def test_parse_resolution_output_accepts_compact_fences_bom_and_wrappers(
 
 
 def test_parse_resolution_output_rejects_unterminated_and_extra_prose() -> None:
-    for bad in ("```json\n[]", "```json\n[]\n```\nextra", json.dumps({"unknown": []})):
+    for bad in (
+        "```json\n[]",
+        "```json\n[]\n```\nextra",
+        "```json\n[]\n```\n```json\n[]\n```",
+        "```json\n```json\n[]\n```\n```",
+        json.dumps({"unknown": []}),
+    ):
         with pytest.raises(distill.CandidateValidationError):
             distill._parse_resolution_output(bad)  # pyright: ignore[reportPrivateUsage]
