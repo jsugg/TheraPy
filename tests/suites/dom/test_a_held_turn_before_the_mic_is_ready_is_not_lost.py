@@ -23,6 +23,7 @@ turn that failed to record — visible, and theirs to retry — never as silence
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import cast
 
 import pytest
@@ -39,6 +40,7 @@ from tests.suites.dom.ramp_microphone import (
 from tests.suites.dom.render_relay import RENDER_RELAY, frame_turn_input, render_streams
 from tests.suites.dom.scheduled_render_ramp import simulate_default_audio_rate
 from tests.utils.capture_attribution import attribute_capture_loss
+from tests.utils.node_contract import check_node_tests
 from tests.utils.ramp_clips import locate_with_whole_buffer_inserts
 
 pytestmark = pytest.mark.dom
@@ -392,6 +394,11 @@ _STALL_PAGE_AFTER_RENDER_ATTACH = """(() => {
         return result;
     };
 })();"""
+
+
+def test_cold_worklet_clock_sampling() -> None:
+    runner = Path(__file__).with_name("capture_cold_worklet_page_stall.mjs")
+    check_node_tests(runner, 5)
 
 
 def test_a_cold_hold_sends_its_buffered_opening_after_a_page_stall(app: AppHarness) -> None:

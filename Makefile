@@ -295,8 +295,11 @@ verify-lanes: ## Collect every lane, record counts, diff against the last run
 
 .PHONY: test-smoke
 test-smoke: ## Browser-free capture, backup, password, PIN, route and client contracts
-	$(PY) -m pytest -q -p no:cacheprovider \
+	$(PY) -m pytest -q -p no:cacheprovider -p tests.utils.smoke_plugin \
 		tests/suites/dom/test_capture_native_source_marker.py::test_native_marker_graph \
+		tests/suites/dom/test_capture_native_source_marker.py::test_native_cutoff_smoke \
+		tests/suites/dom/test_a_held_turn_before_the_mic_is_ready_is_not_lost.py::test_cold_worklet_clock_sampling \
+		tests/suites/unit/test_capture_navigation_anchor.py::test_native_reader_copy_to_anchor_matches_only_read_source \
 		tests/suites/dom/test_capture_clock_checkpoint_refresh.py::test_clock_proof_refreshes_unsafe_first_checkpoint_and_guards_edges \
 		tests/suites/unit/test_ordered_dispatch_http.py::test_ordered_dispatch_preserves_capture_mode_on_voice_upload \
 		tests/suites/unit/test_capture_smart_turn_endpoint.py::test_smart_turn_fallback_smoke \
@@ -310,6 +313,20 @@ test-smoke: ## Browser-free capture, backup, password, PIN, route and client con
 .PHONY: test-voice-regressions
 test-voice-regressions: ## Check microphone startup, recovery and full-server replies in Chromium
 	$(PY) -m pytest -n 0 -q @tests/voice-regressions.txt $(ARGS)
+
+ifneq ($(wildcard src/therapy_care),)
+CARE_VOICE_TESTS := \
+	tests/care/reload/test_care_graceful_reload.py::test_routing_table_uses_exact_sid_cookie_owner_default_and_body_session_keys \
+	tests/care/reload/test_care_graceful_reload.py::test_h11_ingress_keepalive_cutover_peer_header_and_ws_splice
+endif
+
+.PHONY: test-voice-parity
+test-voice-parity: ## Mandatory production-parity voice ingress, admission-ordering and transport gate
+	PYTEST_ADDOPTS= $(PY) -m pytest -q -p no:cacheprovider -p tests.utils.voice_parity_plugin -m "$(if $(CARE_VOICE_TESTS),,integration or e2e)" \
+		tests/suites/integration/test_voice_production_parity.py \
+		tests/suites/integration/test_accounts_voice_channel_lock.py \
+		tests/suites/integration/test_voice_turn_pipeline.py::test_a_suspended_turn_end_cannot_consume_the_next_turn \
+		tests/suites/e2e/test_voice_production_parity_e2e.py $(CARE_VOICE_TESTS) $(ARGS)
 
 .PHONY: test-menu-regressions
 test-menu-regressions: ## Check notification routing and keyboard-only device unlock through the More menu

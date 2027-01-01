@@ -363,9 +363,15 @@ def test_the_speaker_switch_still_owns_reply_audio_after_talk(
     release(app, "pointer")
     finish_talk(app)
 
-    app.page.wait_for_timeout(100)
+    app.page.wait_for_function("() => !talkSilencesReplies")
+    speaker = app.page.locator("#speaker")
+    expect(speaker).to_have_attribute("aria-pressed", "false")
     assert bot_audio(app)["muted"] is True
-    app.page.locator("#speaker").click()
+    app.receive({"type": "presence", "state": "listening"})
+    speak(app, 62)
+    assert bot_audio(app) == {"muted": True, "paused": False}
+    speaker.click()
+    expect(speaker).to_have_attribute("aria-pressed", "true")
     app.page.wait_for_function("() => !document.getElementById('bot-audio').muted")
 
 
@@ -383,6 +389,9 @@ def test_switching_the_speaker_on_during_talk_does_not_unmute_the_reply(
 
     release(app, " ")
     finish_talk(app)
+    app.page.wait_for_function("() => !talkSilencesReplies")
+    app.receive({"type": "presence", "state": "listening"})
+    speak(app, 72)
     app.page.wait_for_function("() => !document.getElementById('bot-audio').muted")
 
 

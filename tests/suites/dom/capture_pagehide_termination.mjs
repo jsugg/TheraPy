@@ -8,12 +8,13 @@ const route = () => ({owner: "owner", session: "conversation"});
 const pcm = () => new Int16Array(1600).fill(1000);
 const nextTask = () => new Promise(setImmediate);
 
-// Readonly startup transactions finish immediately. Write requests succeed before
+// Let startup compact revocations. Later write requests succeed before
 // their transaction completes, so the test controls the durability boundary.
 function recoveryDatabase() {
   const tables = new Map();
   const writes = [];
   let writeQueued;
+  let opening = true;
   const request = result => {
     const req = {result};
     queueMicrotask(() => req.onsuccess());
@@ -21,6 +22,7 @@ function recoveryDatabase() {
   };
   return {
     writes,
+    finishOpening() { opening = false; },
     waitForWrite: () => writes.length ? Promise.resolve() : new Promise(resolve => { writeQueued = resolve; }),
     close() {},
     transaction(_stores, mode) {
@@ -48,12 +50,16 @@ function recoveryDatabase() {
       };
       if (mode === "readonly") setImmediate(() => tx.oncomplete());
       else {
-        writes.push(() => {
+        const commit = () => {
           for (const [name, table] of changes) tables.set(name, table);
           tx.oncomplete();
-        });
-        writeQueued?.();
-        writeQueued = undefined;
+        };
+        if (opening) setImmediate(commit);
+        else {
+          writes.push(commit);
+          writeQueued?.();
+          writeQueued = undefined;
+        }
       }
       return tx;
     },
@@ -109,6 +115,7 @@ async function capture(t, mode, render = null) {
   const runtime = new CaptureRuntime({store, legacy: [], route, onEffect: effect => effects.push(effect)});
   t.after(() => { runtime.close(); store.close(); render?.restore(); });
   assert.equal(await runtime.ready, true);
+  database.finishOpening();
 
   const events = [];
   function makeGraph() {
@@ -148,6 +155,7 @@ async function capture(t, mode, render = null) {
     },
     park: () => graph.park(100_000, null, {drain: true}),
     async commit() {
+      await database.waitForWrite();
       await nextTask();
       assert.equal(database.writes.length, 1);
       database.writes.shift()();
@@ -167,7 +175,6 @@ test("pagehide terminates a parked hold with a committed resendable checkpoint s
   assert.deepEqual(c.events, ["stop", "terminate"]);
   c.runtime.cutoff({pagehide: true});
   assert.deepEqual(c.events, ["stop", "terminate"]);
-  await c.database.waitForWrite();
   await c.commit(); // Recovery on the still-live page promotes the checkpoint to a draft.
   assert.ok(c.store.items().some(({record, durable}) => record.id === turn && durable));
 
@@ -185,6 +192,7 @@ for (const recovery of ["draft", "checkpoint"]) {
     if (recovery === "draft") c.retainDraft();
     else c.checkpoint();
     c.park();
+    await c.database.waitForWrite();
     await nextTask();
     assert.equal(c.database.writes.length, 1);
     c.runtime.cutoff({pagehide: true});

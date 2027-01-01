@@ -349,6 +349,73 @@ test('a relay backlog never puts more than 40 ms ahead of real time into the Web
   await r.close();
 });
 
+test('a relay bounds in-flight samples against rendered progress and paces stale expiry one block at a time', async t => {
+  const c = nativeRelay(t);
+  const r = c.attach(1);
+  const pcm = Float32Array.from({length: 160 * 30}, (_, i) => ((i % 29) - 14) / 32);
+  let rendered = 0;
+  const renderThrough = async target => {
+    const count = target - rendered;
+    if (count <= 0) return;
+    await r.render(pcm.subarray(rendered, target), tags(rendered, count));
+    rendered = target;
+  };
+  await r.push(16000, pcm, 0);
+  assert.equal(r.written.length, 4, 'initial startup respects the 40 ms burst envelope');
+  for (let ms = 10; ms <= 60; ms += 10) {
+    await c.advance(10);
+    await renderThrough(Math.floor(ms / 8) * 128);
+  }
+  assert.equal(r.written.length, 9, 'steady-state render feedback caps in-flight blocks');
+  for (let ms = 61; ms <= 84; ms++) {
+    await c.advance(1);
+    assert.equal(r.written.length, 9, `fresh backpressure holds at ${ms} ms`);
+  }
+  await c.advance(1);
+  assert.equal(r.written.length, 10, 'stale expiry releases exactly one block instead of bursting');
+  await c.advance(1);
+  await renderThrough(Math.floor(70 / 8) * 128);
+  assert.equal(r.written.length, 10, 'delayed receipt re-arms backpressure while still >= 3 blocks in flight');
+  for (let ms = 87; ms <= 95; ms++) {
+    await c.advance(1);
+    assert.equal(r.written.length, 10, `paced single-block cadence holds at ${ms} ms`);
+  }
+  await c.advance(1);
+  await renderThrough(Math.floor(80 / 8) * 128);
+  assert.equal(r.written.length, 11, 'catching up below 3 in-flight blocks wakes the writer immediately');
+  for (let step = 0; step < 30; step++) {
+    await c.advance(10);
+    await renderThrough(Math.min(pcm.length, Math.floor((r.written.length * 160) / 128) * 128));
+  }
+  assert.equal(r.written.length, 30, 'every queued block is delivered');
+  assert.deepEqual(r.written.flatMap(chunk => plane(chunk, 0)), Array.from(pcm));
+  assert.deepEqual(r.written.flatMap(chunk => plane(chunk, 1)), Array.from(tags(0, pcm.length)));
+  await r.close();
+});
+
+test('stopping a backpressured relay cancels its wait slot cleanly', async t => {
+  const c = nativeRelay(t);
+  const r = c.attach(1);
+  const pcm = new Float32Array(160 * 30).fill(0.25);
+  let rendered = 0;
+  await r.push(16000, pcm, 0);
+  for (let ms = 10; ms <= 60; ms += 10) {
+    await c.advance(10);
+    const target = Math.floor(ms / 8) * 128;
+    await r.render(pcm.subarray(rendered, target), tags(rendered, target - rendered));
+    rendered = target;
+  }
+  await c.advance(18);
+  assert.equal(r.written.length, 9);
+  assert.equal(r.aborted, 0);
+  c.send({type: 'detach', source: r.source});
+  await settle();
+  await settle();
+  assert.equal(r.aborted, 1, 'detach wakes the backpressure wait and aborts the relay writer immediately');
+  await c.advance(200);
+  assert.equal(r.written.length, 9, 'no block is written after detach cancels the backpressure wait');
+});
+
 test('a relay block the generator refuses is closed, not leaked',async t=>{
   const r=relay(t,{write() { throw new Error('generator stopped'); }});
   await r.send(16000,new Float32Array(160).fill(.25));
@@ -403,6 +470,7 @@ function nativeRelay(t, {rejectWrite, gateWrite, counters = false, workerOffsetU
     const frameEpoch = 'f', sourceEpoch = 'source-' + source;
     let raw, input, rendered = 0, discardedFrames = 0, rawFrames = 0, queuedFrames = 0;
     const written = [];
+    let aborted = 0;
     const counter = counters ? new MessageChannel() : null;
     if (counter) {
       counter.port1.onmessage = ({data}) => {
@@ -426,6 +494,9 @@ function nativeRelay(t, {rejectWrite, gateWrite, counters = false, workerOffsetU
           if (rejectWrite?.(written.length)) throw new Error('generator write rejected');
           written.push(frame);
           return gateWrite?.(written.length, frame);
+        },
+        abort() {
+          aborted++;
         },
       })});
     t.after(() => send({type:'detach', source}));
@@ -457,7 +528,7 @@ function nativeRelay(t, {rejectWrite, gateWrite, counters = false, workerOffsetU
         await render(plane(chunk, 0), plane(chunk, 1));
       }
     };
-    return {source, frameEpoch, sourceEpoch, written, push, render, play,
+    return {source, frameEpoch, sourceEpoch, written, get aborted() { return aborted; }, push, render, play,
       discard(count, queued) { discardedFrames = count; queuedFrames = queued; },
       eof:async (discards = discardedFrames) => { discardedFrames = discards; raw.close(); await settle(); await settle(); },
       close:async () => { input.close(); await settle(); await settle(); }};
@@ -3709,6 +3780,7 @@ function nativeRelay(t, {rejectWrite, gateWrite, counters = false, workerOffsetU
     const frameEpoch = 'f', sourceEpoch = 'source-' + source;
     let raw, input, rendered = 0, discardedFrames = 0, rawFrames = 0, queuedFrames = 0;
     const written = [];
+    let aborted = 0;
     const counter = counters ? new MessageChannel() : null;
     if (counter) {
       counter.port1.onmessage = ({data}) => {
@@ -3732,6 +3804,9 @@ function nativeRelay(t, {rejectWrite, gateWrite, counters = false, workerOffsetU
           if (rejectWrite?.(written.length)) throw new Error('generator write rejected');
           written.push(frame);
           return gateWrite?.(written.length, frame);
+        },
+        abort() {
+          aborted++;
         },
       })});
     t.after(() => send({type:'detach', source}));
@@ -3763,7 +3838,7 @@ function nativeRelay(t, {rejectWrite, gateWrite, counters = false, workerOffsetU
         await render(plane(chunk, 0), plane(chunk, 1));
       }
     };
-    return {source, frameEpoch, sourceEpoch, written, push, render, play,
+    return {source, frameEpoch, sourceEpoch, written, get aborted() { return aborted; }, push, render, play,
       discard(count, queued) { discardedFrames = count; queuedFrames = queued; },
       eof:async (discards = discardedFrames) => { discardedFrames = discards; raw.close(); await settle(); await settle(); },
       close:async () => { input.close(); await settle(); await settle(); }};
@@ -5106,6 +5181,7 @@ function final7Relay(t, {rejectWrite, gateWrite, counters = false, workerOffsetU
     const frameEpoch = 'f', sourceEpoch = 'source-' + source;
     let raw, input, rendered = 0, discardedFrames = 0, rawFrames = 0, queuedFrames = 0;
     const written = [];
+    let aborted = 0;
     const counter = counters ? new MessageChannel() : null;
     if (counter) {
       counter.port1.onmessage = ({data}) => {
@@ -5129,6 +5205,9 @@ function final7Relay(t, {rejectWrite, gateWrite, counters = false, workerOffsetU
           if (rejectWrite?.(written.length)) throw new Error('generator write rejected');
           written.push(frame);
           return gateWrite?.(written.length, frame);
+        },
+        abort() {
+          aborted++;
         },
       })});
     t.after(() => send({type:'detach', source}));
@@ -5160,7 +5239,7 @@ function final7Relay(t, {rejectWrite, gateWrite, counters = false, workerOffsetU
         await render(plane(chunk, 0), plane(chunk, 1));
       }
     };
-    return {source, frameEpoch, sourceEpoch, written, push, render, play,
+    return {source, frameEpoch, sourceEpoch, written, get aborted() { return aborted; }, push, render, play,
       discard(count, queued) { discardedFrames = count; queuedFrames = queued; },
       eof:async (discards = discardedFrames) => { discardedFrames = discards; raw.close(); await settle(); await settle(); },
       close:async () => { input.close(); await settle(); await settle(); }};

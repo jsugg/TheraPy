@@ -151,17 +151,17 @@ def test_the_weights_can_be_read_before_any_turn_asks_for_them(
     ]
     assert loads == ["success"], f"the warm-up did not read the weights: {loads}"
 
+    # Startup can also embed the semantic anchors. Measure only the first turn here.
+    turn_start = len(metric_calls)
     backend_for(data_dir).embed_query("I had a long day")
-
-    caches = [
-        attrs["cache"]
-        for name, _, attrs in metric_calls
+    turn = metric_calls[turn_start:]
+    assert not any(name == "therapy_embedding_model_load_seconds" for name, _, _ in turn)
+    batches = [
+        attrs
+        for name, _, attrs in turn
         if name == "therapy_embedding_batches_total"
     ]
-    assert caches == ["warm"], (
-        "the turn loaded the weights itself, so the warm-up bought nothing: "
-        f"{caches}"
-    )
+    assert batches == [{"cache": "warm", "outcome": "success"}]
 
 
 def test_a_load_that_happens_in_the_worker_is_still_reported_by_the_server(

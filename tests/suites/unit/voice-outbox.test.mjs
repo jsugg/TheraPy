@@ -200,22 +200,26 @@ function orderedOutbox({records = [], published = [], route, post}) {
 
 test("one conversation's kept recordings are posted in the order they were spoken, one after another", async () => {
   const arrived = [];
-  let sending = 0;
-  const delays = {first: 30, second: 1, third: 15};
+  const pending = [];
   const outbox = orderedOutbox({
     records: [part("third", 3), part("first", 1)],
     published: [part("second", 2)],
     post: async ({id, captureMode}) => {
-      sending += 1;
-      assert.equal(sending, 1, `${id} was sent beside another`);
-      await wait(delays[id]);
-      sending -= 1;
+      const gate = Promise.withResolvers();
+      pending.push({id, finish: gate.resolve});
+      await gate.promise;
       arrived.push([id, captureMode]);
       return "accepted";
     },
   });
   try {
-    await wait(120);
+    for (const expected of ["first", "second", "third"]) {
+      await tick();
+      assert.deepEqual(pending.map(post => post.id), [expected]);
+      pending.shift().finish();
+    }
+    await tick();
+    assert.deepEqual(pending, []);
     assert.deepEqual(arrived, [["first", "hands_free"], ["second", "hands_free"], ["third", "hands_free"]]);
   } finally {
     outbox.close();
@@ -281,4 +285,38 @@ test("parts of a conversation that never got a name go to one conversation, whic
   assert.deepEqual([went.second, went.third], [went.first, went.first]);
   assert.match(went.elsewhere, /^[0-9a-f]{32}$/);
   assert.notEqual(went.elsewhere, went.first);
+});
+
+test("an unreleased partial draft is still discarded when a prior live upload blocks its conversation", async () => {
+  let blocked = true;
+  const discarded = [];
+  const posted = [];
+  const keptRecords = new Map([
+    ["partial", {record: {...part("partial", 1), effect: {...draft({id: "partial"}), disposition: "unsent-partial"}}, durable: true}],
+    ["released", {record: {...part("released", 2), effect: draft({id: "released"})}, durable: true}],
+  ]);
+  const outbox = new VoiceOutbox({
+    accountId: () => "acct_a",
+    store: {
+      storageState: "durable",
+      subscribe: () => () => {},
+      items: () => [...keptRecords.values()],
+      prepareDelivery: async (id, session) => ({...keptRecords.get(id).record, session, turnId: id}),
+      discard: id => { discarded.push(id); keptRecords.delete(id); },
+    },
+    blocked: () => blocked,
+    route: () => ({session: "conversation-a"}),
+    post: async ({id}) => { posted.push(id); return "accepted"; },
+  });
+  try {
+    await wait(30);
+    assert.deepEqual(discarded, ["partial"]);
+    assert.deepEqual(posted, []);
+    blocked = false;
+    outbox.pump();
+    await wait(30);
+    assert.deepEqual(posted, ["released"]);
+  } finally {
+    outbox.close();
+  }
 });
