@@ -12488,7 +12488,6 @@ function localCaptureDemanded() {
   return (
     captureGraphOwnsHandsFree()
     || nativeGesture !== null
-    || hasNativeReleasedTurn()
     || stoppingTurns.some((record) => record.kind === "turn" && !record.done)
     || captureGraph?.ledger?.waitingForMicrophone === true
     || captureArmRequested
@@ -12504,7 +12503,6 @@ function liveInputSuppressed() {
     || pushToTalk
     || captureGraphOwnsHandsFree()
     || nativeGesture !== null
-    || hasNativeReleasedTurn()
     || stoppingTurns.some((record) => record.kind === "turn" && !record.done)
     || captureGraph?.ledger?.waitingForMicrophone === true
     || handsFreeRefusalHeld()
