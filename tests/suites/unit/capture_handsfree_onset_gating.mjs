@@ -302,6 +302,44 @@ test('turning hands-free off mid-turn resets detector state and emits no stale e
   assert.deepEqual(r.detector('endpoint'), [], 'stale endpoint fired after hands-free turned off');
 });
 
+test('releasing a hands-free turn via page clock publishes captured PCM and resets detector', () => {
+  const rate = 16000;
+  const r = rig(rate);
+  r.policy({handsFree: true, endpointMs: 1200});
+  r.feed(500, silence);
+  const speechStart = r.at;
+  r.feed(500, tone(rate, 440, 0.18));
+  const [onset] = r.detector('onset');
+  assert.ok(onset, 'speech opened no hands-free turn');
+  r.core.receive({type: 'arm', id: 'hf-close', mode: 'auto', owner: 'o', session: 's',
+    nativeUs: onset.nativeUs, source: 1, deliveredUs: onset.nativeUs, pressSample: onset.sample, revision: 1});
+  r.core.receive({type: 'promote', id: 'hf-close', mode: 'hands-free', revision: 2});
+  r.core.receive({type: 'policy', id: 'hf-close', granted: true, revision: 3});
+  const releaseFrame = r.at;
+  const releaseUs = Math.round(releaseFrame * 1e6 / rate);
+  r.core.receive({
+    type: 'release', id: 'hf-close', atUs: releaseUs, revision: 4,
+    frameMapping: {
+      markId: 'hf-close', epoch: 'f', sourceEpoch: 's',
+      frameLow: releaseFrame - 128, frameHigh: releaseFrame,
+      mappingValid: true, mappingPending: false, lowerKnown: true,
+    },
+  });
+  r.policy({handsFree: false});
+  r.feed(200, silence);
+  r.core.receive({type: 'input-barrier', atUs: releaseUs + 200_000});
+  r.feed(1800, silence);
+  r.close();
+  const publication = r.effects.find(e => e.type === 'publication' && e.id === 'hf-close');
+  assert.ok(publication, JSON.stringify(r.effects.filter(e => !['level', 'detector'].includes(e.type))));
+  assert.ok(publication.first <= speechStart && publication.end >= releaseFrame,
+    JSON.stringify({publication, speechStart, releaseFrame}));
+  assert.equal(r.payload.length, publication.end - publication.first);
+  const differs = r.payload.findIndex((value, i) => value !== r.input[publication.first + i]);
+  assert.equal(differs, -1, `published PCM differs from captured input at sample ${publication.first + differs}`);
+  assert.deepEqual(r.detector('endpoint'), [], 'stale endpoint fired after UI-released hands-free close');
+});
+
 test('re-enabling hands-free after sound while off still detects fresh speech onset', () => {
   const rate = 16000;
   const r = rig(rate);

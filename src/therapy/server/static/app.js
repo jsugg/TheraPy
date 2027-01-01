@@ -10713,6 +10713,7 @@ function localCaptureDemanded() {
   return (
     captureArmRequested
     || bufferedTurnMode !== null
+    || stoppingTurns.some((record) => record.kind === "turn" && !record.done)
     || liveReopenPending()
     || handsFreeRefusalHeld()
   );
@@ -10724,6 +10725,7 @@ function liveInputSuppressed() {
     || handsFreeRefusalHeld()
     || pushCaptureOwned
     || bufferedTurnMode !== null
+    || stoppingTurns.some((record) => record.kind === "turn" && !record.done)
     || liveReopenPending()
   );
 }
@@ -10815,6 +10817,7 @@ if (window.Companion) {
     const nextPushToTalk = mode === "push";
     let policyChanged = pushToTalk !== nextPushToTalk;
     pushToTalk = nextPushToTalk;
+    window.VoiceDock?.setHandsFree?.(!pushToTalk);
     voiceInputRequested = !pushToTalk;
     if (!pushToTalk && userChanged) {
       window.Companion?.setMicrophoneNotice?.(null, "microphone_unavailable");

@@ -1875,7 +1875,8 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
         clearRelayPendingForSource(event.source);
         relays.get(event.source)?.finishClockWait?.("rejected");
       }
-      const cancelledHandsFreeSource = event.type === "cancel" && handsFreeIds.has(event.id)
+      const endedHandsFreeSource = (event.type === "cancel" || (event.type === "release" && !Number.isSafeInteger(event.releaseSample) && !Number.isFinite(event.nativeUs)))
+        && handsFreeIds.has(event.id)
         ? ledger.sourceForTurn(event.id) : null;
       if (event.type === "promote" && event.mode === "hands-free") handsFreeIds.add(event.id);
       else if (["promote", "release", "cancel", "draft"].includes(event.type)) handsFreeIds.delete(event.id);
@@ -1888,8 +1889,8 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
         streams.delete(event.id);
         relayPendingCheckpoints.delete(event.id);
       }
-      if (cancelledHandsFreeSource !== null && !hasTap(cancelledHandsFreeSource)) {
-        meters.get(cancelledHandsFreeSource)?.reset();
+      if (endedHandsFreeSource !== null && !hasTap(endedHandsFreeSource)) {
+        meters.get(endedHandsFreeSource)?.reset();
       }
       advance(event);
       if (event.type === "checkpoint-ack") {

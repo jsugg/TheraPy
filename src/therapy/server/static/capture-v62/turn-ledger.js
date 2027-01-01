@@ -230,24 +230,37 @@ function nativeRetainedFloor(source) {
   return through ? renderRawCut(source, through) : 0;
 }
 
-function recoveredParts(row, first, end, atUs) {
+function recoveredParts(row, first, end, atUs, successor = null) {
   const {source} = row;
   const {floor, recoveredCap} = nativeExclusion(row);
   const cutUs = row.interruptedUs ?? atUs;
   const pressFloor = Number.isSafeInteger(row.coldRawFirst)
     ? row.coldRawFirst : nativeReadEnd(source, row.rawPressOrdinal);
-  const low = Math.max(pressFloor, floor);
+  const retainedFloor = source.raw?.retainedThrough ?? 0;
+  const low = Math.max(pressFloor, floor, retainedFloor);
   const high = nativeReadEnd(source, row.rawReleaseOrdinal ?? nativeReadOrdinal(source, Number.isFinite(cutUs) ? cutUs : Infinity));
   const bounds = source.raw && Number.isFinite(row.releaseUs) ? rawClockBounds(source.raw) : null;
   // A busy worker reads what was said before the release only after it.
   const said = Math.max(high, bounds && rawReleaseSample(source, row.releaseUs - bounds.lowerUs) || 0);
+  let successorCap = Infinity;
+  if (successor && source.raw) {
+    const index = successor.pressSample ?? renderPressCut(source, successor.pressFrames);
+    if (index !== null) {
+      const frame = successor.assignedFrame ?? successor.pressFrames?.frameLow;
+      const boundary = nativeRawBoundary(successor, index, frame, true);
+      successorCap = boundary ?? Math.min(nativeReadEnd(source, successor.rawPressOrdinal), nativeRawBoundary(successor, index, frame) ?? Infinity);
+    }
+  }
+  const sampledStart = Number.isSafeInteger(row.pressSample);
+  const sampledEnd = Number.isSafeInteger(row.releaseSample)
+    || (sampledStart && row.releaseUs === null && row.interruptedUs === null);
   return source.frames.flatMap(frame => frame.recovered ?? []).flatMap(part => {
     // A turn that starts before its press owns what lies after its first sample. A turn cut at a
-    // sample says no time: only what lies between its own samples is its own.
-    const sampled = Number.isSafeInteger(row.pressSample), opening = part.at === first;
-    if (part.at < first || part.at > end || sampled && (opening || part.at === end)) return [];
-    const start = Math.max(part.first, opening ? low : floor);
-    const limit = Math.min(part.first+part.pcm.length, recoveredCap, opening ? high : said);
+    // sample says no time: only what lies between its own sample edges is its own.
+    const opening = part.at === first;
+    if (part.at < first || part.at > end || sampledStart && opening || sampledEnd && part.at === end) return [];
+    const start = Math.max(part.first, opening ? low : Math.max(floor, retainedFloor));
+    const limit = Math.min(part.first+part.pcm.length, recoveredCap, successorCap, opening ? high : said);
     return start < limit ? [{at:part.at, first:start, pcm:part.pcm.subarray(start-part.first,limit-part.first)}] : [];
   });
 }
@@ -435,7 +448,8 @@ function nativeTailForTurn(row, first, end, atUs, successor, provedEnd) {
       ?? (Math.floor(row.endFrames.frameHigh / QUANTUM) + 1) * QUANTUM
         + Math.ceil(source.tailUs * source.rate / SECOND_US);
     const frame = Math.ceil(target / QUANTUM) * QUANTUM;
-    const ownEnd = nativeRawBoundary(row, frameCut(source, frame), frame);
+    const cut = frameCut(source, frame);
+    const ownEnd = cut < source.count ? relayIndexAt(source, cut) : nativeFrameBoundary(source, frame);
     if (ownEnd === null) return null;
     const readEnd = nativeReadEnd(source, row.rawReleaseOrdinal);
     cap = Math.min(cap, Math.max(ownEnd, readEnd));
@@ -1194,8 +1208,9 @@ export class TurnLedger {
         break;
       case "deadline":
         if (row) {
-          const prior = [...this.#rows.values()].find(other => other.source === row.source && other !== row
-            && other.pressUs < row.pressUs);
+          const rowsForSource = [...this.#rows.values()].filter(other => other.source === row.source);
+          const pos = rowsForSource.indexOf(row);
+          const prior = pos > 0 ? rowsForSource[pos - 1] : null;
           if (prior && !released(row)) {
             this.#release(row, event);
             row.draftAtCut = {reason: "deadline"};
@@ -1203,8 +1218,8 @@ export class TurnLedger {
             break;
           }
           // At the deadline a held successor no longer contests the released turn's cut.
-          if (released(row) && !row.resolveAlone && !row.proposal && [...this.#rows.values()].some(other =>
-            other !== row && other.source === row.source && other.pressUs > row.pressUs && !released(other))) {
+          if (released(row) && !row.resolveAlone && !row.proposal
+            && rowsForSource.slice(pos + 1).some(other => !released(other))) {
             row.resolveAlone = true;
             this.#advance(effects);
             if (!this.#rows.has(row.id) || row.proposal?.revision === this.#revision) break;
@@ -1364,9 +1379,14 @@ export class TurnLedger {
   // Whether the source was read through all the released turn needs; a later revision does not undo it.
   #readThrough(row, tail = true) {
     const {source} = row;
-    if (source.render) return !!row.proposal || (row.pressSample === null ? renderedThrough(source, row.endFrames, row.releaseUs, nativeReadEnd(source, row.rawReleaseOrdinal))
-      : row.releaseSample <= source.count && (!source.raw || rawClockBounds(source.raw))
-        && rawCounterCovers(source, row.releaseSample));
+    if (source.render) {
+      if (row.proposal) return true;
+      if (row.pressSample !== null && row.releaseSample !== null) {
+        return row.releaseSample <= source.count && (!source.raw || rawClockBounds(source.raw))
+          && rawCounterCovers(source, row.releaseSample);
+      }
+      return renderedThrough(source, row.endFrames, row.releaseUs, nativeReadEnd(source, row.rawReleaseOrdinal));
+    }
     const range = this.#range(row);
     return !!range && source.readEndUs >= this.#readsUs(row, range, tail);
   }
@@ -1579,8 +1599,8 @@ export class TurnLedger {
       // this source can still move that start (its cut sets the frontier), so the scan waits for
       // its outcome.
       if (!row.soundScan) {
-        if ([...this.#rows.values()].some(other => other !== row && other.source === source
-          && other.pressUs < row.pressUs)) continue;
+        const rowsForSource = [...this.#rows.values()].filter(other => other.source === source);
+        if (rowsForSource.indexOf(row) > 0) continue;
         const start = source.render
           ? row.pressSample ?? (nativeStartupOpening(row) ? source.frames[0]?.first ?? first : renderPressCut(source, row.pressFrames))
           : this.#clock ? boundary(source, row.pressUs, row.nativePressUs, this.#clock.upper) : null;
@@ -1725,6 +1745,11 @@ export class TurnLedger {
     if (row.pressSample !== null) {
       if (Number.isSafeInteger(event.releaseSample) && event.releaseSample > row.pressSample) {
         row.releaseSample = event.releaseSample;
+        return;
+      }
+      if (Number.isFinite(event.atUs)) {
+        row.releaseUs = event.atUs;
+        if (row.source?.raw) row.rawReleaseOrdinal ??= nativeReadOrdinal(row.source, event.atUs);
       }
       return;
     }
@@ -1824,6 +1849,16 @@ export class TurnLedger {
         frameCut(source,row.assignedFrame ?? 0), source.frames[0]?.first ?? 0,
         source.firstPresentSample ?? 0,
         row.pressSample - Math.round(AUTO_LOOKBACK_US * source.rate / SECOND_US), this.#lookbackFloor(row, row.pressSample));
+      if (row.releaseSample === null && row.releaseUs !== null) {
+        const target = frameTarget(source, row.endFrames, row.releaseUs, nativeReadEnd(source, row.rawReleaseOrdinal));
+        const covered = target?.delivered === true;
+        const endProved = covered && (source.cutoffFrames === undefined
+          || validMapping(source, source.cutoffFrames) && target.frame <= source.cutoffFrames.frameLow);
+        const end = covered ? target.end : source.stopped || source.ended ? source.count : null;
+        return {first, coreFirst: first, end, width: source.tailUs, endProved,
+          counterPending: target?.counterPending === true,
+          clockPending: Boolean(source.raw && !rawClockBounds(source.raw))};
+      }
       const end = row.releaseSample !== null && row.releaseSample <= source.count ? row.releaseSample : null;
       if (source.raw && end !== null) {
         const counterPending = !rawCounterCovers(source, end);
@@ -1911,11 +1946,12 @@ export class TurnLedger {
     if (!assigned) return;
     const {first, end} = assigned, {width} = range;
     const manual = a.pressSample === null;
-    if (manual && !stopped && this.#barrierUs <= a.releaseUs + width) return;
+    const timedRelease = manual || a.releaseSample === null;
+    if (timedRelease && !stopped && this.#barrierUs <= a.releaseUs + width) return;
     const coldPrefix = recoveredColdPrefix(a, first, end, a.releaseUs);
     const problem = a.segmentFault || this.#renderProofFailure(a, {first, end, endMapping: a.endFrames,
-      endFrame: manual ? frameTarget(source, a.endFrames, a.releaseUs, nativeReadEnd(source, a.rawReleaseOrdinal))?.frame ?? Infinity : null},
-      stamp.state, false, coldPrefix);
+      endFrame: timedRelease ? frameTarget(source, a.endFrames, a.releaseUs, nativeReadEnd(source, a.rawReleaseOrdinal))?.frame ?? Infinity : null},
+      stamp.state, false, coldPrefix, b);
     if (problem) {
       this.#draft(a, a.releaseUs ?? a.interruptedUs, effects, problem === "unproved_capture" ? {}
         : {reason: problem, continuity: {continuity: "unconfirmed", gaps: 0, discardedFrames: null}});
@@ -1954,14 +1990,14 @@ export class TurnLedger {
       frameClock:this.#stampRange(a, true).frameClock,
       ...renderEnableReport(range.enableOpening, source.rate),
       sourceFirstTimestampUs: source.firstTimestampUs, sourceFirstDurationUs: source.firstDurationUs,
-      tail: stopped && !manual ? "endpoint" : stopped ? "stopped" : manual ? "rendered" : "endpoint"};
+      tail: stopped && !timedRelease ? "endpoint" : stopped ? "stopped" : timedRelease ? "rendered" : "endpoint"};
     effects.push({type: "publication", ...this.#identity(a), ...a.proposal, pcm});
   }
 
-  #renderProofFailure(row, {first, end, endMapping, endFrame}, stampState, provisional = false, coldPrefix = null) {
+  #renderProofFailure(row, {first, end, endMapping, endFrame}, stampState, provisional = false, coldPrefix = null, successor = null) {
     const {source} = row;
     if (source.raw && row.faultReason && row.faultReason !== "source_ended") return row.faultReason;
-    const recovered = provisional ? [] : recoveredParts(row, first, end, row.releaseUs);
+    const recovered = provisional ? [] : recoveredParts(row, first, end, row.releaseUs, successor);
     if (recovered.some(part => !(coldPrefix && part.at === 0))) {
       return "producer_drop";
     }
@@ -1983,6 +2019,12 @@ export class TurnLedger {
       const startFrame = row.segmentCount > 0 ? frameAt(source, first) : row.pressFrames.frameLow;
       if (endMapping && !validMapping(source, endMapping)
         || frameLossIn(source, startFrame, endFrame, row.segmentCount > 0 ? null : enableOpening)) {
+        return "producer_drop";
+      }
+    } else if (row.releaseSample === null && row.releaseUs !== null) {
+      if (mappingTooWide(source, endMapping)) return "frame_mapping_wide";
+      if (endMapping && !validMapping(source, endMapping)
+        || frameLossIn(source, frameAt(source, first), endFrame)) {
         return "producer_drop";
       }
     }
@@ -2612,9 +2654,8 @@ export class TurnLedger {
       effects.push({type:"not-recorded",...this.#identity(row),reason:"unproved_capture"});
       return;
     }
-    const preceding = [...this.#rows.values()].find(other => other !== row && other.source === row.source
-      && other.pressUs < row.pressUs);
-    if (row.source?.render && preceding) {
+    const rowsForSource = [...this.#rows.values()].filter(other => other.source === row.source);
+    if (row.source?.render && rowsForSource.indexOf(row) > 0) {
       row.terminalRequest = {atUs, options:{continuity, proved, reason, composer}};
       return;
     }
@@ -2670,7 +2711,7 @@ export class TurnLedger {
       const rows = [...this.#rows.values()].filter(other => other.source === source);
       const successor = rows[rows.indexOf(row)+1];
       const retained = nativeTailForTurn(row, first, end, atUs, successor, Boolean(proved || range?.endProved));
-      const recovered = recoveredParts(row, first, end, atUs);
+      const recovered = recoveredParts(row, first, end, atUs, successor);
       const pcm = first < end ? readRange(source, first, end) : new Int16Array(0);
       const kept = retained || recovered.length ? new Int16Array(pcm.length + (retained?.pcm.length ?? 0)
         + recovered.reduce((length, part) => length + part.pcm.length, 0)) : pcm;
@@ -2695,7 +2736,7 @@ export class TurnLedger {
         unsure ||= tailLoss;
         const producerLoss = recovered.length > 0 || tailLoss
           || rawLossIn(row, first, end) || renderLossIn(row, first, end)
-          || manual && frameLossIn(source, low, high);
+          || (manual || row.releaseSample === null && row.releaseUs !== null) && frameLossIn(source, low, high);
         reason = nativeDraftReason(row, reason, producerLoss);
         if (producerLoss) continuity = {continuity:"unconfirmed", gaps:0, discardedFrames:null};
       }

@@ -29,6 +29,7 @@
     startTyping,
     endpoint: () => state.endpoint,
     setEndpoint,
+    setHandsFree,
     // The page's lifecycle is no longer read here. `app.js` owns the single
     // `visibilitychange` listener because it also decides when the recording is
     // released, and while both files listened, which of those two happened first
@@ -286,23 +287,29 @@
     stopTyping();
   }
 
+  function setHandsFree(enabled) {
+    const next = Boolean(enabled);
+    if (next === state.handsFree) return;
+    state.handsFree = next;
+    // Leaving hands-free sends anything the user already said; switching modes from a manual gesture cancels it.
+    if (!next && state.handsFreeTurn) emitStop(false);
+    else if (state.tapListening || state.phase === "held") emitStop(true);
+    else if (state.phase === "pending") {
+      dispatch("therapy:voice-disarm", {});
+    }
+    state.tapListening = false;
+    state.handsFreeTurn = false;
+    state.heardVoice = false;
+    endRefusedTurn();
+    resetGesture();
+    elements.handsFree?.setAttribute("aria-pressed", String(state.handsFree));
+    elements.halo?.classList.toggle("hands-free", state.handsFree);
+    renderListening();
+  }
+
   function wireHandsFree() {
     elements.handsFree.addEventListener("click", () => {
-      state.handsFree = !state.handsFree;
-      // Leaving either mode abandons whatever turn it had open — a latched tap,
-      // a held gesture, or a hands-free turn the voice detector had started.
-      if (state.tapListening || state.handsFreeTurn
-          || state.phase === "held") emitStop(true);
-      else if (state.phase === "pending") {
-        dispatch("therapy:voice-disarm", {});
-      }
-      state.tapListening = false;
-      state.handsFreeTurn = false;
-      state.heardVoice = false;
-      endRefusedTurn();
-      resetGesture();
-      elements.handsFree.setAttribute("aria-pressed", String(state.handsFree));
-      elements.halo.classList.toggle("hands-free", state.handsFree);
+      setHandsFree(!state.handsFree);
       dispatch("therapy:hands-free", { enabled: state.handsFree });
       renderListening();
     });

@@ -247,7 +247,8 @@ export function mountVoiceDock({input, doc = document, holdTimer = setTimeout,
     handsFree = enabled;
     if (!enabled && gesture && (!gesture.mode || gesture.mode === "hands-free")) {
       clearContact();
-      endGesture("cancel", nowUs());
+      // Closing hands-free must send anything the user already spoke instead of dropping it.
+      endGesture(gesture.mode === "hands-free" ? "release" : "cancel", nowUs());
     }
     input({type: "meter-policy", endpointMs: ENDPOINT_TIMINGS[endpoint], endpointCapMs: ENDPOINT_CAPS[endpoint], handsFree});
     render();
@@ -292,7 +293,8 @@ export function mountVoiceDock({input, doc = document, holdTimer = setTimeout,
   });
   listen(handsFreeButton, "click", event => {
     clearContact();
-    endGesture("cancel", occurrence(event));
+    // Leaving hands-free finishes and sends an active hands-free turn; switching from a manual hold still cancels it.
+    endGesture(handsFree && gesture?.mode === "hands-free" ? "release" : "cancel", occurrence(event));
     setHandsFree(!handsFree);
     doc.dispatchEvent(new CustomEvent("therapy:hands-free", {detail: {enabled: handsFree}}));
     render();

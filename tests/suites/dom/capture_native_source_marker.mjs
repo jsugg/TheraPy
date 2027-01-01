@@ -5468,3 +5468,58 @@ test('F7-4 cancelling a successor preserves the pending predecessors uncounted s
   assert.equal(c.effects.some(e=>e.type==='publication'),false);
   assert.deepEqual(c.payload,int16(pcm.subarray(0,1280)),'a cancelled successor cannot prune audio still owned by its predecessor');
 });
+
+test('hands-free page-clock close preserves recovered PCM at the successor boundary without duplication',async t=>{
+  const c=nativeRelay(t),relay=c.attach(1),pcm=rawSignal(24*160);
+  const mapping=(name,frame)=>({...mark(name,frame),sourceEpoch:relay.sourceEpoch});
+  const onset=6*160;
+  for(let i=0;i<24;i++){
+    await relay.push(16000,pcm.subarray(i*160,(i+1)*160),i*10000);await c.advance(10);
+    if(i!==14){
+      const chunk=relay.written[i];
+      await relay.render(Float32Array.from(plane(chunk,0)),Float32Array.from(plane(chunk,1)));
+    }
+    if(i===10){
+      c.send({type:'arm',id:'H',mode:'auto',owner:'o',session:'s',source:1,nativeUs:onset*62.5,
+        deliveredUs:c.timeOriginUs+110000,pressSample:onset});
+      c.send({type:'promote',id:'H',mode:'hands-free'});c.send({type:'policy',id:'H',granted:true});
+    }
+    if(i===14){
+      // Close hands-free by page clock right as packet 14 is dropped, then immediately press manual hold B.
+      c.send({type:'release',id:'H',atUs:c.timeOriginUs+150000,frameMapping:mapping('releaseH',14*160)});
+      c.send({type:'arm',id:'B',mode:'hold',owner:'o',session:'s',pressUs:c.timeOriginUs+150000,
+        deliveredUs:c.timeOriginUs+150000,frameMapping:mapping('armB',14*160)});
+      c.send({type:'promote',id:'B',mode:'hold'});c.send({type:'policy',id:'B',granted:true});
+    }
+  }
+  c.send({type:'release',id:'B',atUs:c.timeOriginUs+240000,frameMapping:mapping('releaseB',23*160)});
+  c.send({type:'input-barrier',atUs:c.timeOriginUs+1000000});
+  await relay.eof();await relay.close();
+  const h=c.effects.find(e=>e.id==='H'&&['draft','publication'].includes(e.type));
+  const b=c.effects.find(e=>e.id==='B'&&['draft','publication'].includes(e.type));
+  assert.ok(h,'hands-free turn produced no outcome');
+  assert.ok(b,'successor manual hold produced no outcome');
+  assert.equal(h.type,'draft');
+  assert.deepEqual(c.payload,int16(pcm),'recovered packet at the timed hands-free successor boundary must not be lost or duplicated');
+});
+
+test('hands-free page-clock close preserves unrendered raw tail during a render stall',async t=>{
+  const c=nativeRelay(t),relay=c.attach(1),pcm=rawSignal(15*160);
+  const mapping=(name,frame)=>({...mark(name,frame),sourceEpoch:relay.sourceEpoch});
+  const onset=6*160;
+  for(let i=0;i<15;i++){
+    await relay.push(16000,pcm.subarray(i*160,(i+1)*160),i*10000);await c.advance(10);
+    if(i<12)await relay.play();
+    if(i===10){
+      c.send({type:'arm',id:'H',mode:'auto',owner:'o',session:'s',source:1,nativeUs:onset*62.5,
+        deliveredUs:c.timeOriginUs+110000,pressSample:onset});
+      c.send({type:'promote',id:'H',mode:'hands-free'});c.send({type:'policy',id:'H',granted:true});
+    }
+  }
+  c.send({type:'release',id:'H',atUs:c.timeOriginUs+150000,frameMapping:mapping('releaseH',15*160)});
+  c.send({type:'source-cutoff',source:1,hardRelayCutoff:true,frameMapping:mapping('cutoff',15*160)});
+  await relay.close();
+  const h=c.effects.find(e=>e.id==='H'&&e.type==='draft');
+  assert.ok(h,'stalled hands-free page-clock close produced no draft');
+  assert.deepEqual(c.payload,int16(pcm),'unrendered raw tail before timed hands-free close must not be dropped');
+});
