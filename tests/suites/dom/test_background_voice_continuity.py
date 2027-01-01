@@ -628,6 +628,315 @@ def test_media_session_play_clears_pause_silence(app: AppHarness) -> None:
     assert app.page.evaluate("() => botAudio.muted") is False
 
 
+def test_segmented_publication_fences_v113_and_survives_page_reload(app: AppHarness) -> None:
+    """Segmented publications stay invisible to v113 (`segpub:`) and survive a full page reload."""
+    app.page.add_init_script("window.__therapyManualSegmentSeconds = 0.25;")
+    app.reopen()
+
+    staged: dict[int, bytes] = {}
+    allow_finalize = False
+    finalize_seen = 0
+    accepted: list[dict[str, object]] = []
+
+    def handle_segment(route: Route) -> None:
+        nonlocal finalize_seen
+        url = route.request.url
+        if url.endswith("/finalize"):
+            finalize_seen += 1
+            body = cast(dict[str, object], json.loads(route.request.post_data or "{}"))
+            if not allow_finalize:
+                route.fulfill(status=503, content_type="application/json", body='{"detail":"offline"}')
+                return
+            accepted.append(body)
+            total = cast(int, body["total_segments"])
+            stitched = b"".join(staged[i] for i in range(total))
+            route.fulfill(
+                status=202,
+                content_type="application/json",
+                body=json.dumps({
+                    "status": "accepted",
+                    "session_id": "test-session",
+                    "turn_id": body["turn_id"],
+                    "sample_count": len(stitched) // 2,
+                    "sha256": hashlib.sha256(stitched).hexdigest(),
+                }),
+            )
+            return
+        match = re.search(r"/voice-segments/[^/]+/(\d+)$", url)
+        assert match is not None
+        idx = int(match.group(1))
+        raw = route.request.post_data_buffer or b""
+        staged[idx] = raw
+        route.fulfill(
+            status=202,
+            content_type="application/json",
+            body=json.dumps({
+                "status": "staged",
+                "segment_index": idx,
+                "sha256": hashlib.sha256(raw).hexdigest(),
+                "bytes": len(raw),
+            }),
+        )
+
+    app.page.context.route("**/api/sessions/*/voice-segments/**", handle_segment)
+    _live_conversation(app)
+
+    mic = app.page.locator("#mic")
+    mic.click()
+    wait_for_capture_progress(app, nonzero=True)
+    waited = 0
+    while len(staged) < 2 and waited < 6000:
+        app.page.wait_for_timeout(150)
+        waited += 150
+    assert len(staged) >= 2
+
+    # Click Stop while /finalize returns 503 so the publication remains durable in IndexedDB.
+    mic.click()
+    waited = 0
+    while finalize_seen < 1 and waited < 6000:
+        app.page.wait_for_timeout(150)
+        waited += 150
+    assert finalize_seen >= 1
+
+    # Inspect IndexedDB directly: v113 `publications` store must have 0 rows (rollback fence!),
+    # while `checkpoint-pcm` holds both `segpub:` and `seg:` entries.
+    idb_before = cast(
+        dict[str, object],
+        app.page.evaluate(
+            """async () => {
+                const db = await new Promise((resolve, reject) => {
+                    const req = indexedDB.open("therapy-voice-capture-v62", 3);
+                    req.onsuccess = () => resolve(req.result);
+                    req.onerror = () => reject(req.error);
+                });
+                const tx = db.transaction(["publications", "checkpoint-pcm"], "readonly");
+                const readAll = (store) => new Promise((res, rej) => {
+                    const r = store.getAll();
+                    r.onsuccess = () => res(r.result);
+                    r.onerror = () => rej(r.error);
+                });
+                const [pubs, chunks] = await Promise.all([
+                    readAll(tx.objectStore("publications")),
+                    readAll(tx.objectStore("checkpoint-pcm")),
+                ]);
+                db.close();
+                return {
+                    v113Publications: pubs.length,
+                    segPubKeys: chunks.filter(c => String(c.id).startsWith("segpub:")).map(c => c.id),
+                    segKeys: chunks.filter(c => String(c.id).startsWith("seg:")).map(c => [c.id, c.first]),
+                };
+            }"""
+        ),
+    )
+    assert idb_before["v113Publications"] == 0, f"segmented publication leaked into v113 store: {idb_before}"
+    assert len(cast(list[object], idb_before["segPubKeys"])) == 1
+    assert len(cast(list[object], idb_before["segKeys"])) >= 2
+
+    # Allow /finalize and perform an ACTUAL full page reload (`app.reopen()`)!
+    allow_finalize = True
+    app.reopen()
+    _live_conversation(app)
+
+    waited = 0
+    while not accepted and waited < 10000:
+        app.page.wait_for_timeout(150)
+        waited += 150
+    assert len(accepted) == 1, "reloaded page must hydrate segpub:+seg: from IDB and finalize"
+    req = accepted[0]
+    total = cast(int, req["total_segments"])
+    assert total >= 3
+    assert set(staged.keys()) >= set(range(total))
+
+
+def test_interrupted_latched_recording_stays_as_recoverable_draft_and_sends_on_click(
+    app: AppHarness,
+) -> None:
+    """A background mic mute cuts a latched multi-segment recording into a manual draft, never auto-discarded."""
+    app.page.add_init_script("window.__therapyManualSegmentSeconds = 0.25;")
+    app.reopen()
+
+    staged: dict[int, bytes] = {}
+    finalized: list[dict[str, object]] = []
+    deleted_urls: list[str] = []
+
+    def handle_segment(route: Route) -> None:
+        url = route.request.url
+        if route.request.method.upper() == "DELETE":
+            deleted_urls.append(url)
+            route.fulfill(status=204, body="")
+            return
+        if url.endswith("/finalize"):
+            body = cast(dict[str, object], json.loads(route.request.post_data or "{}"))
+            finalized.append(body)
+            total = cast(int, body["total_segments"])
+            stitched = b"".join(staged[i] for i in range(total))
+            route.fulfill(
+                status=202,
+                content_type="application/json",
+                body=json.dumps({
+                    "status": "accepted",
+                    "session_id": "test-session",
+                    "turn_id": body["turn_id"],
+                    "sample_count": len(stitched) // 2,
+                    "sha256": hashlib.sha256(stitched).hexdigest(),
+                }),
+            )
+            return
+        match = re.search(r"/voice-segments/[^/]+/(\d+)$", url)
+        assert match is not None
+        idx = int(match.group(1))
+        raw = route.request.post_data_buffer or b""
+        staged[idx] = raw
+        route.fulfill(
+            status=202,
+            content_type="application/json",
+            body=json.dumps({
+                "status": "staged",
+                "segment_index": idx,
+                "sha256": hashlib.sha256(raw).hexdigest(),
+                "bytes": len(raw),
+            }),
+        )
+
+    app.page.route("**/api/sessions/*/voice-segments/**", handle_segment)
+    _live_conversation(app)
+
+    app.page.locator("#mic").click()
+    wait_for_capture_progress(app, nonzero=True)
+    _set_hidden(app, True)
+    waited = 0
+    while len(staged) < 2 and waited < 6000:
+        app.page.wait_for_timeout(150)
+        waited += 150
+    assert len(staged) >= 2
+
+    # Simulate OS background audio-focus mute interrupting the microphone track.
+    app.page.evaluate("() => micTrack.dispatchEvent(new Event('mute'))")
+    app.page.wait_for_selector("[data-voice-unsent-send]", timeout=6000)
+
+    # Return to visible: saved-draft toast appears, and VoiceOutbox does NOT auto-discard or auto-send!
+    _set_hidden(app, False)
+    app.page.wait_for_selector('.toast.show[data-notice="recording-interrupted-draft"]', timeout=4000)
+    app.page.wait_for_timeout(600)
+    assert deleted_urls == [], "VoiceOutbox must not auto-discard interrupted latched draft segments"
+    assert finalized == [], "interrupted latched draft must wait for explicit owner Send click"
+    assert app.page.locator("[data-voice-unsent-send]").count() == 1
+
+    # Owner explicitly clicks Send on the draft -> finalizes the full stitched recording!
+    app.page.locator("[data-voice-unsent-send]").click()
+    waited = 0
+    while not finalized and waited < 8000:
+        app.page.wait_for_timeout(150)
+        waited += 150
+    assert len(finalized) == 1
+    assert cast(int, finalized[0]["total_segments"]) >= 2
+
+
+def test_stale_outbox_never_defeats_app_lock_and_streamed_pre_bind_end_controls_push(
+    app: AppHarness,
+) -> None:
+    """Stale outbox/archive entries do not spoof active background progress; Care streamed pre-bind end gates Push."""
+    session_id = _live_conversation(app)
+
+    # 1) Stale undelivered outbox + queued archive entries must NOT count as active background progress.
+    app.page.evaluate(
+        """() => {
+            audioTurnOutbox.set("stale-turn", { turnId: "stale-turn", undelivered: true, messages: [] });
+            owedArchivedReplyQueue.push({ key: "stale:1", sessionId: "test-session", turnId: "1" });
+            Turn.reset();
+        }"""
+    )
+    assert app.page.evaluate("() => hasActiveBackgroundProgress()") is False
+    # Genuine live reply playback DOES count as active background progress.
+    app.page.evaluate("() => { replyPlaying = true; }")
+    assert app.page.evaluate("() => hasActiveBackgroundProgress()") is True
+    app.page.evaluate(
+        """() => {
+            replyPlaying = false;
+            audioTurnOutbox.delete("stale-turn");
+            owedArchivedReplyQueue.length = 0;
+        }"""
+    )
+
+    # 2) Care streamed-reply pre-bind completion while hidden:
+    #    - Un-sounded pre-bind completion MUST NOT send answer_shown.
+    #    - Sounded + rising-energy pre-bind completion MUST bind via stream_id and send answer_shown.
+    _set_hidden(app, True)
+    app.page.evaluate(
+        """() => {
+            speakerOverride = true;
+            applySpeaker();
+            let paused = false;
+            Object.defineProperty(botAudio, 'paused', {configurable: true, get: () => paused});
+            window.__rtpSamples = 10000;
+            window.__rtpEnergy = 0.2;
+            __rtc.latest().getStats = async () => new Map([
+                ['media', {id: 'media', type: 'inbound-rtp', kind: 'audio', codecId: 'codec',
+                    totalSamplesReceived: window.__rtpSamples, concealedSamples: 0,
+                    totalAudioEnergy: window.__rtpEnergy}],
+                ['codec', {type: 'codec', clockRate: 48000}],
+            ]);
+        }"""
+    )
+
+    # Case 2a: Pre-bind start -> end WITHOUT reply_speaking:sounding -> bind -> landing: NO ack!
+    app.receive({
+        "type": "answer_playout", "phase": "start", "session_id": session_id,
+        "stream_id": "s-nosound", "execution_id": "e-nosound", "owner_generation": "gen-1",
+    })
+    app.page.wait_for_timeout(120)
+    app.page.evaluate("() => { window.__rtpSamples = 20000; window.__rtpEnergy = 0.8; }")
+    app.receive({
+        "type": "answer_playout", "phase": "end", "session_id": session_id,
+        "stream_id": "s-nosound", "execution_id": "e-nosound", "owner_generation": "gen-1",
+        "completed": True, "audio_ms": 100,
+    })
+    app.page.wait_for_timeout(80)
+    app.receive({
+        "type": "transcript", "role": "assistant", "id": 94, "stream_id": "s-nosound",
+        "session_id": session_id, "text": "Unsounded pre-bind reply", "language": "en",
+        "owner_generation": "gen-1",
+    })
+    app.receive({
+        "type": "answer_landed", "landing_id": "land-stream-nosound", "session_id": session_id,
+        "assistant_turn_ids": [94], "client_turn_ids": [],
+    })
+    app.page.wait_for_timeout(400)
+    assert "land-stream-nosound" not in [m.get("landing_id") for m in app.sent() if m.get("type") == "answer_shown"]
+
+    # Case 2b: Pre-bind start -> reply_speaking:sounding -> rising energy -> end -> bind -> landing: ACKS!
+    app.receive({
+        "type": "answer_playout", "phase": "start", "session_id": session_id,
+        "stream_id": "s-ok", "execution_id": "e-ok", "owner_generation": "gen-1",
+    })
+    app.receive({
+        "type": "reply_speaking", "phase": "sounding", "session_id": session_id,
+        "stream_id": "s-ok", "execution_id": "e-ok", "owner_generation": "gen-1",
+    })
+    app.page.wait_for_timeout(120)
+    app.page.evaluate("() => { window.__rtpSamples = 32000; window.__rtpEnergy = 1.6; }")
+    app.receive({
+        "type": "answer_playout", "phase": "end", "session_id": session_id,
+        "stream_id": "s-ok", "execution_id": "e-ok", "owner_generation": "gen-1",
+        "completed": True, "audio_ms": 100,
+    })
+    app.page.wait_for_timeout(80)
+    app.receive({
+        "type": "transcript", "role": "assistant", "id": 95, "stream_id": "s-ok",
+        "session_id": session_id, "text": "Sounded pre-bind reply", "language": "en",
+        "owner_generation": "gen-1",
+    })
+    app.receive({
+        "type": "answer_landed", "landing_id": "land-stream-ok", "session_id": session_id,
+        "assistant_turn_ids": [95], "client_turn_ids": [],
+    })
+    waited = 0
+    while "land-stream-ok" not in [m.get("landing_id") for m in app.sent() if m.get("type") == "answer_shown"] and waited < 3000:
+        app.page.wait_for_timeout(100)
+        waited += 100
+    assert "land-stream-ok" in [m.get("landing_id") for m in app.sent() if m.get("type") == "answer_shown"]
+
+
 @pytest.mark.parametrize("width", [320, 390])
 @pytest.mark.parametrize("key", ["voiceRecordingInterruptedDraft", "handsFreeBackgroundStopped"])
 def test_background_notices_fit_within_phone_viewport_widths(

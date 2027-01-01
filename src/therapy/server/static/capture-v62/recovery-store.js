@@ -173,9 +173,10 @@ function currentRetryEvidence(record) {
 export function canRetryDraft(record) {
   const {effect, session} = record;
   return effect.type === "draft" && currentRetryEvidence(record)
-    && session && effect.granted && effect.pcm?.length
+    && session && effect.granted && (effect.pcm?.length || effect.segmentCount > 0)
     && (effect.memoryOnly || effect.continuity === "unconfirmed"
-      || effect.disposition === "unsent-partial" && !isStalePartial(record));
+      || effect.disposition === "unsent-partial" && !isStalePartial(record)
+      || Boolean(effect.segmentFault));
 }
 
 function resendableDraft(record) {
@@ -939,7 +940,7 @@ export class RecoveryStore {
         if (checkpoint && !saved.raw.pcm.some(sample => sample !== 0)) this.discard(id);
         return null;
       }
-      const ownId = delivery && record.ids.length === 1 ? record.id : null;
+      const ownId = (delivery || segmentCount > 0) && record.ids.length === 1 ? record.id : null;
       const onset = ownId ? record.onset ?? record.effect.onset ?? saved?.onset : undefined;
       const captureMode = record.ids.length === 1 ? record.captureMode ?? record.effect.captureMode ?? saved?.captureMode : undefined;
       const digest = await pcmDigest(pcm);
@@ -956,13 +957,15 @@ export class RecoveryStore {
           ...(onset ? {onset} : {}), ...(captureMode ? {captureMode} : {})};
         return record.intent;
       }
-      const result = await this.#withLocks(database, record.ids, () => transaction(database, "readwrite", async (records, revocations, checkpoints, _audio, publications) => {
+      const result = await this.#withLocks(database, record.ids, () => transaction(database, "readwrite", async (records, revocations, checkpoints, audio, publications) => {
         const [stored, ...evidence] = await Promise.all([
           resultOf(records.get(id)), ...record.ids.map(id => resultOf(revocations.getKey(id))),
         ]);
         let current = stored;
         if (checkpoint && !current) {
-          const [stamp, publication] = await Promise.all([resultOf(checkpoints.get(id)), resultOf(publications.get(id))]);
+          const [stamp, publication] = await Promise.all([
+            resultOf(checkpoints.get(id)), getPublicationRecord(id, audio, publications),
+          ]);
           if (!stamp || publication || stamp.owner !== record.owner
             || stamp.session !== record.session || !delivery && !safeCheckpoint(stamp) || isStalePartial(record)) return null;
           if (stamp.revision !== saved.revision) return later();

@@ -5155,7 +5155,7 @@ function sendUnsentAudioTurnDraft(turnId) {
     draft.discarding = true;
     void (async () => {
       try {
-        const intent = await captureRecoveryStore?.prepareDelivery?.(turnId, destination);
+        const intent = await captureRecoveryStore?.prepareRetry?.(turnId, destination);
         if (!intent) {
           draft.discarding = false;
           return;
