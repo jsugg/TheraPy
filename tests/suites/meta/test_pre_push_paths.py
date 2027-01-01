@@ -171,6 +171,32 @@ def test_voice_push_rejects_untracked_inputs_but_allows_local_artifacts(repo: Pa
     assert not gate.evaluate_push(_ref(head), cwd=repo, require_matching_head=False).fail_closed
 
 
+@pytest.mark.parametrize("path", [
+    "src/therapy/server/static/companion.js",
+    "tests/suites/e2e/outage_speech.py",
+    "tests/data/audio/one_sentence_16k.wav",
+    "tests/data/audio/dia-largo.wav",
+    "tests/data/audio/hola-alder.wav",
+    "tests/data/audio/como-estas.wav",
+    "tests/utils/pipecat_frames_harness.py",
+    "tests/utils/voice_pipeline_scenario.py",
+    "tests/utils/voice_stream_client.py",
+])
+def test_parity_requires_committed_voice_inputs(repo: Path, path: str) -> None:
+    head = _commit(repo, path, "reference input")
+    changed = gate.evaluate_push(_ref(head), cwd=repo)
+    assert changed.required, changed.reason
+    assert not changed.fail_closed
+    assert changed.matched_paths == (path,)
+
+    _git(repo, "rm", "--cached", path)
+    _git(repo, "commit", "-qm", "Omit the reference input")
+    removed = _git(repo, "rev-parse", "HEAD")
+    omitted = gate.evaluate_push(_ref(removed, head), cwd=repo)
+    assert omitted.fail_closed
+    assert path in omitted.reason
+
+
 def test_main_advancing_separately_does_not_trigger_a_docs_branch(repo: Path) -> None:
     head = _commit(repo, DOC, "draft\n")
     _git(repo, "switch", "-qc", "advanced", "origin/main")

@@ -16,13 +16,16 @@ Field & browser findings (2026-12-24 & 2027-01-01):
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import suppress
 
 import pytest
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import Page, Route, expect
 
 from tests.suites.dom.harness import CAPTURE_KIND_PARAMS, AppHarness
 from tests.suites.dom.ramp_microphone import (
     go_live,
+    observe_ledger_reasons,
     open_ramp_microphone,
     play,
     speak_in_band,
@@ -71,6 +74,7 @@ def test_programmatic_hands_free_off_releases_active_turn_and_clears_red_dot(
 ) -> None:
     """`Companion.onMicMode('push')` / `VoiceDock.setHandsFree(false)` mid-turn sends speech and clears UI at once."""
     uploads = _setup_live(app, producer)
+    observe_ledger_reasons(app)
     page = app.page
 
     page.click("#hands-free")
@@ -122,15 +126,34 @@ def test_programmatic_hands_free_off_releases_active_turn_and_clears_red_dot(
         arg=active_turn_id,
         timeout=8_000,
     )
+    messages = _sent_audio_turns(app)
     ends = [
         msg
-        for msg in _sent_audio_turns(app)
+        for msg in messages
         if msg.get("turn_id") == active_turn_id and msg.get("phase") == "end"
     ]
     assert ends, f"active hands-free turn {active_turn_id} was never closed on wire: {_sent_audio_turns(app)}"
-    assert ends[-1].get("posted") is True, (
-        f"active hands-free turn {active_turn_id} was dropped instead of uploaded: {ends!r}"
-    )
+    try:
+        assert ends[-1].get("posted") is True, (
+            f"active hands-free turn {active_turn_id} was dropped instead of uploaded: {ends!r}"
+        )
+    except AssertionError as error:
+        wire = [
+            (msg.get("phase"), msg.get("seq"), msg.get("posted", False))
+            for msg in messages if msg.get("turn_id") == active_turn_id
+        ]
+        sizes = [len(body) for url, body in uploads if str(active_turn_id) in url]
+        error.add_note(f"{producer} wire={wire} HTTP bytes={sizes}")
+        with suppress(PlaywrightError):
+            evidence = page.evaluate("""id => {
+              const draft = captureRecoveryStore?.items().find(({record}) => record.ids.includes(id))?.record.effect;
+              return {
+                retained: draft && {reason: draft.reason, disposition: draft.disposition, samples: draft.pcm?.length},
+                effects: window.__ledgerReasons?.filter(effect => effect.id === id),
+              };
+            }""", active_turn_id)
+            error.add_note(f"Capture evidence: {evidence}")
+        raise
     matching_uploads = [body for url, body in uploads if str(active_turn_id) in url]
     assert matching_uploads, f"no HTTP upload recorded for {active_turn_id}"
     assert len(matching_uploads[0]) > 4_000, (

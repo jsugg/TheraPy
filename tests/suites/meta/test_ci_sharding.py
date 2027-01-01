@@ -2115,6 +2115,7 @@ def test_early_contracts_run_before_the_shard_plans() -> None:
         "tests/suites/unit/test_account_unlock.py::test_the_right_pin_unlocks_and_marks_the_unlock_time",
         "tests/suites/integration/test_route_policy.py::test_manifest_matches_every_fastapi_operation",
         "tests/suites/integration/test_static.py::test_every_locale_defines_every_string",
+        "tests/suites/meta/test_llm_defaults.py::test_ollama_install_instructions_match_the_default",
         "tests/suites/meta/test_client_failure_registry.py",
     ]
     if (REPO_ROOT / ".git").exists():
@@ -2153,7 +2154,12 @@ def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() 
             "Verify CI sharding, test priorities and coverage gates",
             "uv run --locked python -m pytest tests/suites/meta/test_ci_sharding.py "
             "tests/suites/meta/test_ci_test_priorities.py "
-            "tests/suites/meta/test_pre_push_paths.py -p no:cacheprovider -q",
+            "tests/suites/meta/test_pre_push_paths.py "
+            "tests/suites/meta/test_e2e_shards.py::test_the_shard_runner_reads_what_the_void_plugin_emits "
+            "tests/suites/meta/test_e2e_shards.py::test_a_precondition_void_shard_returns_98_and_names_its_kind "
+            "tests/suites/meta/test_e2e_shards.py::test_an_exit_98_the_runner_cannot_verify_reads_red "
+            "tests/suites/meta/test_e2e_shards.py::test_keeping_going_past_a_void_still_lets_a_later_red_win "
+            "-p no:cacheprovider -q",
         ),
     ):
         check = _named_step(job, name)

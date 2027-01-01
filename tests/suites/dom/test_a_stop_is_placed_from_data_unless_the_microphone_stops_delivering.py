@@ -530,7 +530,6 @@ def test_worklet_second_press_behind_starved_tail_keeps_both_in_order(app: AppHa
     _assert_audio_was_kept_off_wire(app, [first, second], "two starved worklet turns")
 
 
-@WORKLET_ONLY
 @pytest.mark.parametrize("tail_delivered", [False, True], ids=["short", "covered-late-reply"])
 def test_worklet_ended_epoch_waits_for_a_late_mapping_only_when_the_tail_can_be_covered(
     static_page: Page, tail_delivered: bool,

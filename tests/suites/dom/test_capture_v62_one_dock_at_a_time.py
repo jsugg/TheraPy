@@ -16,7 +16,6 @@ import pytest
 from tests.suites.dom.harness import (
     CAPTURE_KIND_PARAMS,
     PIN_WORKLET_CAPTURE,
-    WORKLET_ONLY,
     AppHarness,
 )
 
@@ -712,7 +711,6 @@ def _hold_through_render_fault(app: AppHarness) -> None:
     app.page.mouse.up()
 
 
-@WORKLET_ONLY
 def test_worklet_graph_fault_before_promotion_cannot_rebuild_fails_once(app: AppHarness) -> None:
     app.show_debug_notices()
     _open(app, "worklet")
@@ -736,11 +734,12 @@ def test_worklet_graph_fault_before_promotion_cannot_rebuild_fails_once(app: App
       held: pendingLedgerPress, graph: captureGraph !== null, turn: Turn.state,
       pressed: document.getElementById("mic").getAttribute("aria-pressed"),
     })""")
-    assert state == {"held": None, "graph": False, "turn": "idle", "pressed": "false"}, state
+    assert state == {"held": None, "graph": False, "turn": "failed", "pressed": "false"}, state
+    assert app.turn == {"state": "failed", "reason": "not_recorded"}
+    assert app.page.locator("[data-voice-capture-failed]").count() == 1
     assert _listeners(app) == ONE_EACH
 
 
-@WORKLET_ONLY
 def test_worklet_graph_fault_before_promotion_replays_into_rebuilt_graph(app: AppHarness) -> None:
     _hold_through_render_fault(app)
     app.page.wait_for_function("""() => captureGraph?.kind === 'worklet'
@@ -751,7 +750,6 @@ def test_worklet_graph_fault_before_promotion_replays_into_rebuilt_graph(app: Ap
     assert _listeners(app) == ONE_EACH
 
 
-@WORKLET_ONLY
 def test_worklet_rebuilt_graph_cannot_attach_microphone_fails_once(app: AppHarness) -> None:
     app.show_debug_notices()
     _open(app, "worklet")
@@ -781,7 +779,6 @@ def test_worklet_rebuilt_graph_cannot_attach_microphone_fails_once(app: AppHarne
     assert _listeners(app) == ONE_EACH
 
 
-@WORKLET_ONLY
 def test_worklet_closed_dock_leaves_composer_to_its_replacement(app: AppHarness) -> None:
     _open(app, "worklet")
     app.start_conversation()
