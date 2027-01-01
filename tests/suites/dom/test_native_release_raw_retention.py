@@ -88,7 +88,14 @@ def test_native_release_retains_upstream_pcm(app: AppHarness, rate: int, ending:
         actual = report['draft']['pcm']
     else:
         turns = wire_turns(app)
-        assert len(turns) == 1
+        assert len(turns) == 1, app.page.evaluate("""() => JSON.stringify({
+          effects: __drain.effects,
+          inputHoles: __rampMic.heard?.holes,
+          retained: __rampMic.kept.map(({id, disposition, reason, pcm}) =>
+            ({id, disposition, reason, samples: pcm.length})),
+          wire: (__rtc.channel()?.sent ?? []).map(JSON.parse).filter(m => m.type === 'audio_turn')
+            .map(({turn_id, phase, seq}) => ({turn_id, phase, seq})),
+        })""")
         actual = next(iter(turns.values()))
     signature = report.pop('signature')
     expected = report.pop('expected')
