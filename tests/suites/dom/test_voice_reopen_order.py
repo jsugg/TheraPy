@@ -1,12 +1,47 @@
 """An earlier upload may still be waiting for its channel when a later draft reopens."""
 
 import pytest
-from playwright.sync_api import Route
+from playwright.sync_api import Browser, BrowserContext, Page, Route
 
 from tests.suites.dom.harness import AppHarness
 from tests.suites.dom.test_mobile_settings_and_crisis import dom_browser as dom_browser
 
 pytestmark = [pytest.mark.dom, pytest.mark.fake_clock]
+
+
+@pytest.fixture(autouse=True)
+def observe_webkit_workers(dom_browser: Browser, monkeypatch: pytest.MonkeyPatch) -> None:
+    if dom_browser.browser_type.name != "webkit":
+        return
+    new_page = BrowserContext.new_page
+
+    def observed(context: BrowserContext) -> Page:
+        page = new_page(context)
+        page.add_init_script("""{
+          const ready = window.readyCaptureWorkers = new WeakSet();
+          window.Worker = class extends Worker {
+            constructor(...args) {
+              super(...args);
+              this.addEventListener("message", ({data}) => {
+                if (data?.type === "effect" && data.effect?.type === "ready") ready.add(this);
+              });
+            }
+          };
+        }""")
+        return page
+
+    monkeypatch.setattr(BrowserContext, "new_page", observed)
+
+
+def _wait_for_capture(app: AppHarness) -> None:
+    # Storage readiness does not cover module loads interrupted by navigation or the 26s jump.
+    browser = app.page.context.browser
+    if browser and browser.browser_type.name == "webkit":
+        app.page.wait_for_function(
+            """() => [captureGraph, captureStandbyGraph].every(graph =>
+                graph?.ledger?.renderNode && window.readyCaptureWorkers.has(graph.worker))""",
+            timeout=5000,
+        )
 
 
 @pytest.mark.parametrize("receipt", ["history", "http"])
@@ -38,6 +73,7 @@ def test_reopening_keeps_a_released_draft_behind_an_unconfirmed_upload(
         route.fulfill(status=202, json={})
 
     app.page.route("**/api/sessions/*/voice-turns/*", receive)
+    _wait_for_capture(app)
     app.reopen()
     assert app.page.evaluate("() => captureRuntime.ready")
     app.page.wait_for_function(
@@ -47,6 +83,7 @@ def test_reopening_keeps_a_released_draft_behind_an_unconfirmed_upload(
     other: tuple[str, bytes] = ("elsewhere/voice-turns/third", b"\x01\x00\x02\x00")
     assert requests == [other]
     expected: list[tuple[str, bytes]] = [other]
+    _wait_for_capture(app)
     if receipt == "history":
         assert app.page.evaluate("() => captureRuntime.intake('previous', 'first')")
     else:

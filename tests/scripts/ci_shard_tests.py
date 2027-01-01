@@ -331,6 +331,8 @@ def _dom_priorities(changed: Sequence[str]) -> list[str]:
         groups.append("durability")
     if _RELOAD_PATHS.intersection(changed):
         groups.append("reload")
+    if "src/therapy/server/static/capture-v62/app.js" in changed:
+        groups.append("mic")
     return groups
 
 
@@ -362,6 +364,13 @@ def _priority_nodes(nodeids: Sequence[str], groups: Sequence[str]) -> set[str]:
     if "reload" in groups:
         priority.update(_RELOAD_CASES)
         priority.update(n for n in nodeids if n.partition("::")[0] in {_HANDOFF_MODULE, _REOPEN_MODULE})
+    if "mic" in groups:
+        priority.update({
+            "tests/suites/dom/test_capture_v62_a_released_turn_drains_only_on_proof.py::"
+            "test_a_new_microphone_mid_hold_is_never_read_for_the_old_ones_turn",
+            "tests/suites/dom/test_voice_capture_arming.py::test_ended_conversation_releases_pending_flush_sender_ownership",
+            "tests/suites/dom/test_voice_turn_delivery.py::test_the_native_recorder_keeps_the_next_turn_after_reconnect",
+        })
     return priority
 
 

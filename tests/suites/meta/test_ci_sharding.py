@@ -1321,7 +1321,7 @@ def test_a_model_takes_its_name_only_whole(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(("file", "expected"), [
     ("app.js", "account voice layout menu"),
-    ("capture-v62/app.js", "account voice layout menu durability"),
+    ("capture-v62/app.js", "account voice layout menu durability mic"),
     ("capture-v62/capture-core.js", "durability"),
     ("capture-v62/capture-graph.js", "durability"),
     ("capture-v62/capture-runtime.js", "durability reload"),
@@ -1359,7 +1359,7 @@ def test_changed_paths_only_prioritize_the_browser_plan(tmp_path: Path) -> None:
         "tests/suites/dom/test_signin_password_reset.py": "registration",
         "tests/suites/dom/test_ui_polish_layout.py": "registration layout",
         "src/therapy/server/static/app.js": "account voice layout menu",
-        "src/therapy/server/static/capture-v62/app.js": "account voice layout menu durability",
+        "src/therapy/server/static/capture-v62/app.js": "account voice layout menu durability mic",
         "tests/suites/dom/test_capture_v62_a_hold_the_page_unloads_during_is_kept.py": "durability",
         "tests/suites/dom/test_capture_pagehide.py": "durability",
         "tests/suites/dom/test_capture_startup.py": "durability",
@@ -1452,7 +1452,13 @@ def test_dom_priorities_preserve_the_balanced_plan(tmp_path: Path) -> None:
         "tests/suites/dom/test_device_unlock.py::test_a_computer_needs_no_mouse",
     ]
     assert (REPO_ROOT / menu_file).read_text().splitlines() == menu
-    targets.extend(ci_shard_tests.manifest_files([*selectors, watchdog, *menu, *sorted(layout | registration)]))
+    mic = {
+        "tests/suites/dom/test_capture_v62_a_released_turn_drains_only_on_proof.py::"
+        "test_a_new_microphone_mid_hold_is_never_read_for_the_old_ones_turn",
+        "tests/suites/dom/test_voice_capture_arming.py::test_ended_conversation_releases_pending_flush_sender_ownership",
+        "tests/suites/dom/test_voice_turn_delivery.py::test_the_native_recorder_keeps_the_next_turn_after_reconnect",
+    }
+    targets.extend(ci_shard_tests.manifest_files([*selectors, watchdog, *menu, *sorted(layout | registration | mic)]))
     unload = "tests/suites/dom/test_capture_v62_a_hold_the_page_unloads_during_is_kept.py"
     runtime = "tests/suites/dom/test_capture_v62_runtime.py"
     pagehide = "tests/suites/dom/test_capture_pagehide.py"
@@ -1493,7 +1499,7 @@ def test_dom_priorities_preserve_the_balanced_plan(tmp_path: Path) -> None:
     voice_nodes = {n for n in nodes if n in selectors or n.partition("::")[0] == selectors[-1]}
     assert set(selectors[:2]) < voice_nodes
     shards, _, _ = ci_shard_tests.build_shard_plan(nodes, 3)
-    groups = ("account", "registration", "voice", "watchdog", "layout", "menu", "durability", "reload")
+    groups = ("account", "registration", "voice", "watchdog", "layout", "menu", "durability", "reload", "mic")
     for active in ("", *groups, " ".join(groups)):
         with patch.dict(os.environ, CI_DOM_PRIORITIES=active), patch.object(
             ci_shard_tests, "collect_nodeids", return_value=nodes,
@@ -1531,6 +1537,8 @@ def test_dom_priorities_preserve_the_balanced_plan(tmp_path: Path) -> None:
             expected.update(durability)
         if "reload" in active:
             expected.update(reload_cases)
+        if "mic" in active:
+            expected.update(mic)
         assert sorted(priorities) == sorted(expected)
 
 
@@ -1582,6 +1590,12 @@ def test_shard_explains_failed_phases_before_the_next_test(tmp_path: Path) -> No
         "def test_case(resource): raise ValueError('wrong note\\n' + 'x' * 800)\n"
         "def test_skip(): pytest.skip('optional')\n"
         "def test_expected(): pytest.xfail('expected')\n"
+        "def test_upload():\n"
+        "    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError\n"
+        "    log = ' logs '.center(60, '=') + '\\n' + 'waiting for request ' * 20 + '\\n' + '=' * 60\n"
+        "    error = PlaywrightTimeoutError('Upload timeout\\n' + log)\n"
+        "    error.add_note('First hands-free upload: staged=0 kept=1')\n"
+        "    raise error\n"
         "def test_last(): pass\n",
         encoding="utf-8",
     )
@@ -1595,15 +1609,19 @@ def test_shard_explains_failed_phases_before_the_next_test(tmp_path: Path) -> No
     assert result.returncode == 1, result.stdout + result.stderr
     prefix = "test_phases.py::test_"
     lines = [line for line in result.stdout.splitlines() if line.startswith("ci-shard: ")]
-    assert len(lines) == 3
+    assert len(lines) == 4
     assert lines[0] == f"ci-shard: error {prefix}case[setup] [setup] LookupError: missing input"
     assert lines[1].startswith(f"ci-shard: failed {prefix}case[both] [call] ValueError: wrong note")
     assert len(lines[1]) < 400
     assert lines[2] == f"ci-shard: error {prefix}case[both] [teardown] RuntimeError: cleanup failed"
     assert result.stdout.index(lines[0]) < result.stdout.index(f"starting {prefix}case[both]")
     assert result.stdout.index(lines[2]) < result.stdout.index(f"starting {prefix}skip")
+    assert lines[3].startswith(f"ci-shard: failed {prefix}upload [call] ")
+    assert "Upload timeout First hands-free upload: staged=0 kept=1" in lines[3]
+    assert len(lines[3].split("[call] ", 1)[1]) <= 300
+    assert result.stdout.index(lines[3]) < result.stdout.index(f"starting {prefix}last")
     data = json.loads(report.read_text())
-    assert data["selected"] == data["executed"] == 5
+    assert data["selected"] == data["executed"] == 6
     assert data["node_outcomes"][prefix + "case[both]"]["outcome"] == "error"
     assert data["node_outcomes"][prefix + "last"]["outcome"] == "passed"
 
@@ -1841,6 +1859,35 @@ def test_a_browser_shard_reports_its_whole_manifest_and_keeps_other_timings(tmp_
         aggregate()
 
 
+def test_handsfree_gate_requires_the_release_and_reset_regressions() -> None:
+    from tests.suites.unit import test_capture_handsfree_onset_gating as onset
+
+    cases = [
+        "releasing a hands-free turn via page clock publishes captured PCM and resets detector",
+        "turning hands-free off mid-turn resets detector state and emits no stale endpoint",
+        *(f"other {i}" for i in range(35)),
+    ]
+    lines = [f"ok {i} - {case}\n" for i, case in enumerate(cases, 1)]
+    report = "".join(lines) + "# pass 37\n# skipped 0\n# todo 0\n"
+    with patch.object(subprocess, "run") as run:
+        run.return_value.returncode = 0
+        run.return_value.stderr = ""
+        for mode in ("", "loading", "failed"):
+            run.return_value.stdout = report
+            onset.test_handsfree_onset_gating(mode)
+            for invalid in (
+                report.replace(cases[0], "replacement"),
+                report.replace(cases[1], "replacement"),
+                report.replace(lines[-1], "").replace("# pass 37", "# pass 36"),
+                report.replace("# skipped 0", "# skipped 1"),
+                report.replace("# todo 0", "# todo 1"),
+                report.replace(cases[-1], "capture_handsfree_onset_gating.mjs"),
+            ):
+                run.return_value.stdout = invalid
+                with pytest.raises(AssertionError):
+                    onset.test_handsfree_onset_gating(mode)
+
+
 def test_outbox_requires_the_order_and_blocked_draft_regressions() -> None:
     from tests.suites.unit import test_voice_outbox as outbox
 
@@ -1960,12 +2007,31 @@ def test_smart_turn_smoke_requires_one_named_case_and_keeps_the_full_sweep() -> 
     case = "Smart Turn fallback keeps both words through 1800 ms and splits at 2100 ms"
     with patch.object(subprocess, "run") as run:
         run.return_value.returncode = 0
+        run.return_value.stderr = ""
         run.return_value.stdout = "ok 1 - capture_smart_turn_endpoint.mjs\n# pass 1\n"
         with pytest.raises(AssertionError):
             endpoint.test_smart_turn_fallback_smoke()
         run.return_value.stdout = f"ok 1 - {case}\n# pass 1\n"
         endpoint.test_smart_turn_fallback_smoke()
         assert f"--test-name-pattern=^{case}$" in run.call_args.args[0]
+        with pytest.raises(AssertionError):
+            endpoint.test_capture_smart_turn_endpoint()
+
+        energy = "16 kHz energy fallback keeps a 1.8 s pause in one turn across lead=7264..7328 and still splits >2.0 s silence"
+        cases = [case, *(f"other {i}" for i in range(39)), energy]
+        lines = [f"ok {i} - {name}\n" for i, name in enumerate(cases, 1)]
+        report = "".join(lines) + "# pass 41\n# skipped 0\n# todo 0\n"
+        for invalid in (
+            report.replace(lines[1], "").replace("# pass 41", "# pass 40"),
+            report.replace(case, "replacement"),
+            report.replace(energy, "replacement"),
+            report.replace("# skipped 0", "# skipped 1"),
+            report.replace("# todo 0", "# todo 1"),
+        ):
+            run.return_value.stdout = invalid
+            with pytest.raises(AssertionError):
+                endpoint.test_capture_smart_turn_endpoint()
+        run.return_value.stdout = report
         endpoint.test_capture_smart_turn_endpoint()
         assert not any(arg.startswith("--test-name-pattern") for arg in run.call_args.args[0])
 

@@ -13,6 +13,12 @@ const FALLBACK = {
   failed: () => { throw new Error('the VAD did not load'); },
 }[process.env.THERAPY_VAD_FALLBACK];
 
+function seal(r, {id, revision, first, end}) {
+  r.core.receive({type: 'published', id, revision});
+  const sealed = r.effects.filter(e => e.type === 'sealed' && e.id === id);
+  assert.deepEqual(sealed.map(e => [e.revision, e.first, e.end]), [[revision, first, end]], 'publication was not sealed');
+}
+
 function rig(rate) {
   const effects = [], payload = [], input = [];
   const core = createCaptureCore({host: 'test', loadVad: FALLBACK, post(message) {
@@ -264,6 +270,7 @@ test('the published turn is the unfiltered input, from before its first word', (
   assert.equal(r.payload.length, publication.end - publication.first);
   const differs = r.payload.findIndex((value, i) => value !== r.input[publication.first + i]);
   assert.equal(differs, -1, `published PCM differs from the captured input at sample ${publication.first + differs}`);
+  seal(r, publication);
 });
 
 for (const rate of [16000, 48000]) {
@@ -337,6 +344,7 @@ test('releasing a hands-free turn via page clock publishes captured PCM and rese
   assert.equal(r.payload.length, publication.end - publication.first);
   const differs = r.payload.findIndex((value, i) => value !== r.input[publication.first + i]);
   assert.equal(differs, -1, `published PCM differs from captured input at sample ${publication.first + differs}`);
+  seal(r, publication);
   assert.deepEqual(r.detector('endpoint'), [], 'stale endpoint fired after UI-released hands-free close');
 });
 
