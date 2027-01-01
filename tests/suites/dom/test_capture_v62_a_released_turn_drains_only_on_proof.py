@@ -689,7 +689,6 @@ def test_a_new_microphone_mid_hold_is_never_read_for_the_old_ones_turn(
 
 
 def _render_drain(app: AppHarness, **kwargs: object) -> None:
-    app.page.add_init_script(_EXACT_RAMP_CONTEXT)
     # The outbox can remove an unreleased hold before the next animation frame.
     observe_draft = """
       captureRecoveryStore.subscribe(() => {
@@ -815,6 +814,7 @@ def _pin_render_stop(
 def test_worklet_hidden_page_stops_the_released_clone_on_render_end(
     app: AppHarness, after_quanta: int,
 ) -> None:
+    app.page.add_init_script(_EXACT_RAMP_CONTEXT)
     if after_quanta == 13:
         app.page.add_init_script(RENDER_RELAY)
     _pin_render_stop(app, after_quanta)
@@ -862,6 +862,7 @@ def test_worklet_hidden_page_stops_the_released_clone_on_render_end(
 def test_worklet_hard_boundary_stops_the_draining_clone_in_its_task(
     app: AppHarness, boundary: str,
 ) -> None:
+    app.page.add_init_script(_EXACT_RAMP_CONTEXT)
     fire = (
         "window.dispatchEvent(new Event('pagehide'));"
         if boundary == "pagehide" else "document.dispatchEvent(new Event('freeze'));"
@@ -906,6 +907,7 @@ def test_worklet_draining_clone_stops_without_a_worker_reply(app: AppHarness) ->
 
 @WORKLET_ONLY
 def test_worklet_hidden_held_turn_stops_its_clone_and_keeps_the_prefix(app: AppHarness) -> None:
+    app.page.add_init_script(_EXACT_RAMP_CONTEXT)
     _render_drain(app, stall_ms=600, release=False)
     _worklet_retained_prefix(app)
     elapsed, state = _render_clone_stop(app)
