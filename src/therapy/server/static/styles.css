@@ -1894,12 +1894,16 @@ button.toggle[aria-pressed="false"] { opacity: 0.44; }
 .check-in-meta-lead { overflow-wrap: anywhere; }
 .check-in-status {
   display: inline-block;
-  padding: 0.08rem 0.45rem;
-  border-radius: 999px;
+  max-width: 100%;
+  padding: 0.12rem 0.5rem;
+  border-radius: 0.65rem;
   background: var(--ink-200);
   color: var(--muted);
   font-size: 0.76rem;
-  white-space: nowrap;
+  line-height: 1.35;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: start;
 }
 .msg-focus-flash {
   outline: 2px solid var(--accent);

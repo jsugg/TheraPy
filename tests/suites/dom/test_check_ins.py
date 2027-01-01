@@ -2083,10 +2083,117 @@ def test_snoozed_before_push_retry_is_available_in_history(app: AppHarness) -> N
     open_check_ins(app)
     entry = app.page.locator('#past-check-ins [data-job-id="j1"]')
     expect(entry).to_contain_text("Guitar", timeout=1500)
+    _assert_each_part_fits(
+        app,
+        "#past-check-ins",
+        "#past-check-ins .check-in-entry-action",
+        "#past-check-ins .check-in-meta",
+    )
     entry.click()
     sheet = app.page.locator(".sheet.show")
     expect(sheet).to_contain_text("Guitar")
     expect(sheet.get_by_role("button", name="Talk about this")).to_be_visible()
+
+
+_WAITED_NOT_SENT = {
+    "en": "No notification was sent for this one. It waited for you here.",
+    "es": "Esta vez no se envió ninguna notificación. El mensaje te esperó aquí.",
+    "pt": "Nenhuma notificação foi enviada desta vez. A mensagem esperou por você aqui.",
+}
+
+
+def assert_past_check_in_status_pills_fit(app: AppHarness) -> None:
+    """Long `waitedNotSent` status pills wrap inside their card across 320..1280 px in EN/ES/PT."""
+    stub_check_ins(
+        app,
+        jobs=[
+            _job(
+                id="app-only",
+                message_id="m-app-only",
+                topic=None,
+                about=None,
+                reach="app_only",
+                result={"in_app": 1},
+                delivered_at="2026-12-31T18:00",
+            ),
+            _job(
+                id="snoozed-wait",
+                state="retry",
+                message_id="m-snoozed",
+                disposition="snoozed",
+                topic="Guitar",
+                reach=None,
+                delivered_at=None,
+                result=None,
+                created_at="2026-12-30T18:00",
+            ),
+            _job(
+                id="opened-short",
+                message_id="m-opened",
+                topic="Sleep",
+                reach="opened",
+                delivered_at="2026-12-29T18:00",
+                opened_at="2026-12-29T18:10",
+            ),
+        ],
+    )
+    for locale, waited_label in _WAITED_NOT_SENT.items():
+        _speak(app, locale, 390)
+        open_check_ins(app)
+        statuses = app.page.locator(_PAST_STATUS)
+        expect(statuses).to_have_count(3, timeout=3000)
+        labels = [text.strip() for text in statuses.all_text_contents()]
+        assert labels == [waited_label, waited_label, _WORDS[locale]["statuses"][0]], (
+            f"locale={locale}: unexpected status pills {labels!r}"
+        )
+        for width in [*_PHONES, 1280]:
+            app.page.set_viewport_size({"width": width, "height": 844})
+            _assert_each_part_fits(
+                app,
+                _PAST_CARD,
+                "#past-check-ins",
+                "#past-check-ins .check-in-entry-action",
+                "#past-check-ins .check-in-meta",
+            )
+            issues = app.page.evaluate(
+                """(vw) => {
+                  const problems = [];
+                  const past = document.getElementById("past-check-ins");
+                  if (past.scrollWidth > past.clientWidth + 1) {
+                    problems.push(`#past-check-ins horizontal overflow ${past.scrollWidth}>${past.clientWidth}`);
+                  }
+                  if (document.documentElement.scrollWidth > vw + 1) {
+                    problems.push(`document horizontal overflow ${document.documentElement.scrollWidth}>${vw}`);
+                  }
+                  for (const entry of past.querySelectorAll(".check-in-entry-action")) {
+                    const entryBox = entry.getBoundingClientRect();
+                    const meta = entry.querySelector(".check-in-meta");
+                    const status = entry.querySelector(".check-in-status");
+                    const metaBox = meta.getBoundingClientRect();
+                    const statusBox = status.getBoundingClientRect();
+                    if (statusBox.left < metaBox.left - 1 || statusBox.right > metaBox.right + 1) {
+                      problems.push(`status escapes meta: ${statusBox.left}..${statusBox.right} vs ${metaBox.left}..${metaBox.right}`);
+                    }
+                    // Reserve the right chevron gutter (padding-inline-end: 1.75rem).
+                    if (statusBox.right > entryBox.right - 20) {
+                      problems.push(`status encroaches chevron: ${statusBox.right} > ${entryBox.right - 20}`);
+                    }
+                    if (statusBox.right > vw + 1 || statusBox.left < -1) {
+                      problems.push(`status escapes viewport ${vw}: ${statusBox.left}..${statusBox.right}`);
+                    }
+                    if (status.scrollWidth > status.clientWidth + 1) {
+                      problems.push(`status clips text: ${status.scrollWidth}>${status.clientWidth}`);
+                    }
+                  }
+                  return problems;
+                }""",
+                width,
+            )
+            assert issues == [], f"locale={locale} width={width}: {issues}"
+
+
+def test_past_check_in_waited_status_pill_wraps_inside_card(app: AppHarness) -> None:
+    assert_past_check_in_status_pills_fit(app)
 
 
 def test_failed_history_preview_retries_the_same_action(app: AppHarness) -> None:
