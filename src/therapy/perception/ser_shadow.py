@@ -1,10 +1,4 @@
-"""Read-only staging shadow harness comparing two streaming SER `.ser` artifacts.
-
-Evaluates a baseline (e.g. ``v1.7.0-nemotron``) and a drop-in candidate (e.g.
-``v1.8`` / ``v1.8.1``) side by side on archived mono WAV turns using the same
-streaming hop cadence and opt-in ``ser`` phrase-framing configuration, without
-mutating SQLite databases or injecting any voice-tone prompt notes.
-"""
+"""Read-only staging comparison of streaming and utterance SER models on archived WAV turns."""
 
 from __future__ import annotations
 
@@ -12,6 +6,7 @@ import argparse
 import importlib
 import inspect
 import json
+import os
 import sqlite3
 import time
 import wave
@@ -27,6 +22,9 @@ import numpy.typing as npt
 from therapy.perception.ser_adapter import (
     _status,  # pyright: ignore[reportPrivateUsage]
 )
+from therapy.perception.ser_streaming import (
+    _is_non_streaming_artifact_error,  # pyright: ignore[reportPrivateUsage]
+)
 from therapy.perception.ser_wire import FIRST_HOP_BYTES, HOP_BYTES, RATE
 
 STEADY_LABELS: frozenset[str] = frozenset({"calm", "neutral"})
@@ -35,9 +33,9 @@ SAD_FEAR_LABELS: frozenset[str] = frozenset({"sad", "fearful"})
 
 @dataclass(frozen=True, slots=True)
 class ShadowStreamConfig:
-    """Streaming SER parameters used by the staging shadow comparator."""
+    """SER parameters used by the staging shadow comparator."""
 
-    frame_mode: Literal["hop", "phrase"] = "phrase"
+    frame_mode: Literal["hop", "window", "phrase"] = "phrase"
     silence_rms_dbfs: float = -45.0
     phrase_pause_hops: int = 2
     phrase_min_active_hops: int = 4
@@ -232,8 +230,35 @@ def _stream_score_pcm(
     return record, elapsed_ms
 
 
+def _utterance_score_pcm(
+    analyzer: Any, pcm: bytes, *, language: str | None
+) -> tuple[dict[str, object], float]:
+    started = time.perf_counter()
+    samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / np.float32(32768.0)
+    record = dict(analyzer.analyze(samples, sample_rate_hz=RATE, language=language))
+    return record, round((time.perf_counter() - started) * 1000.0, 2)
+
+
+def _score_pcm(
+    analyzer: Any, pcm: bytes, *, language: str | None
+) -> tuple[dict[str, object], float]:
+    score = _stream_score_pcm if hasattr(analyzer, "open_stream") else _utterance_score_pcm
+    return score(analyzer, pcm, language=language)
+
+
 def _build_stream_config(api: Any, cfg: ShadowStreamConfig) -> object:
-    config_cls = api.StreamConfig
+    return _build_config(api.StreamConfig, cfg, frame_mode=cfg.frame_mode, max_concurrent_streams=1)
+
+
+def _build_analysis_config(api: Any, cfg: ShadowStreamConfig) -> object:
+    return _build_config(
+        api.AnalysisConfig, cfg,
+        frame_mode="phrase" if cfg.frame_mode == "phrase" else "window",
+        schema_version="ser.utterance/v3",
+    )
+
+
+def _build_config(config_cls: Any, cfg: ShadowStreamConfig, **options: object) -> object:
     sig = inspect.signature(config_cls)
     accepts_var_kw = any(
         param.kind is inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
@@ -242,19 +267,15 @@ def _build_stream_config(api: Any, cfg: ShadowStreamConfig) -> object:
         "min_duration_s": cfg.min_duration_s,
         "max_duration_s": cfg.max_duration_s,
         "silence_rms_dbfs": cfg.silence_rms_dbfs,
-        "max_concurrent_streams": 1,
         "isolation": "inline",
         "max_threads": cfg.max_threads,
-        "frame_mode": cfg.frame_mode,
+        **options,
         "phrase_pause_hops": cfg.phrase_pause_hops,
         "phrase_min_active_hops": cfg.phrase_min_active_hops,
         "phrase_max_hops": cfg.phrase_max_hops,
     }
     if not accepts_var_kw and cfg.frame_mode == "phrase" and "frame_mode" not in sig.parameters:
-        raise ValueError(
-            "Installed ser StreamConfig does not support frame_mode='phrase'; "
-            "install ser @ 56b20a42a8f8e77e73eb5fed26c5f96f25fc934b."
-        )
+        raise ValueError(f"Installed ser {config_cls.__name__} does not support frame_mode='phrase'")
     filtered = {
         k: v for k, v in desired.items() if accepts_var_kw or k in sig.parameters
     }
@@ -328,8 +349,8 @@ def compare_models_on_audio(
     for item in turns:
         pcm = _load_wav_pcm16_16k(item.audio_path)
         duration_s = round(len(pcm) / (2.0 * RATE), 2)
-        base_rec, base_ms = _stream_score_pcm(baseline_analyzer, pcm, language=item.language)
-        cand_rec, cand_ms = _stream_score_pcm(candidate_analyzer, pcm, language=item.language)
+        base_rec, base_ms = _score_pcm(baseline_analyzer, pcm, language=item.language)
+        cand_rec, cand_ms = _score_pcm(candidate_analyzer, pcm, language=item.language)
         base_sum = summarize_record(base_rec)
         cand_sum = summarize_record(cand_rec)
         base_summaries.append(base_sum)
@@ -361,6 +382,8 @@ def compare_models_on_audio(
         "mode": "staging_shadow_readonly",
         "baseline_model": baseline_label,
         "candidate_model": candidate_label,
+        "baseline_analyzer_kind": "streaming" if hasattr(baseline_analyzer, "open_stream") else "utterance",
+        "candidate_analyzer_kind": "streaming" if hasattr(candidate_analyzer, "open_stream") else "utterance",
         "stream_config": {
             "frame_mode": stream_config.frame_mode,
             "silence_rms_dbfs": stream_config.silence_rms_dbfs,
@@ -381,6 +404,42 @@ def compare_models_on_audio(
     }
 
 
+def _load_shadow_analyzer(
+    api: Any,
+    *,
+    model_path: Path,
+    expected_sha256: str | None,
+    cfg: ShadowStreamConfig,
+    onnx_path: Path | None = None,
+) -> Any:
+    args = {
+        "profile": "medium",
+        "model_path": str(model_path),
+        "expected_sha256": expected_sha256,
+    }
+    previous = os.environ.get("SER_MEDIUM_ONNX_PATH")
+    if onnx_path is not None:
+        os.environ["SER_MEDIUM_ONNX_PATH"] = str(onnx_path)
+    try:
+        if (
+            cfg.frame_mode != "window"
+            and getattr(api, "StreamingAnalyzer", None) is not None
+            and getattr(api, "StreamConfig", None) is not None
+        ):
+            try:
+                return api.StreamingAnalyzer.load(**args, config=_build_stream_config(api, cfg))
+            except Exception as exc:
+                if not _is_non_streaming_artifact_error(api, exc):
+                    raise
+        return api.UtteranceAnalyzer.load(**args, config=_build_analysis_config(api, cfg))
+    finally:
+        if onnx_path is not None:
+            if previous is None:
+                os.environ.pop("SER_MEDIUM_ONNX_PATH", None)
+            else:
+                os.environ["SER_MEDIUM_ONNX_PATH"] = previous
+
+
 def run_shadow_comparison(
     turns: Sequence[ShadowTurnInput],
     *,
@@ -388,23 +447,20 @@ def run_shadow_comparison(
     candidate_model: Path,
     baseline_sha256: str | None = None,
     candidate_sha256: str | None = None,
+    baseline_onnx_path: Path | None = None,
+    candidate_onnx_path: Path | None = None,
     stream_config: ShadowStreamConfig = DEFAULT_SHADOW_STREAM_CONFIG,
 ) -> dict[str, object]:
-    """Load baseline and candidate streaming models sequentially and return the shadow report."""
+    """Load each model with its own ONNX path and compare the same turns."""
     api = importlib.import_module("ser.api")
-    cfg = _build_stream_config(api, stream_config)
-    baseline = api.StreamingAnalyzer.load(
-        profile="medium",
-        model_path=str(baseline_model),
-        expected_sha256=baseline_sha256,
-        config=cfg,
+    baseline = _load_shadow_analyzer(
+        api, model_path=baseline_model, expected_sha256=baseline_sha256,
+        cfg=stream_config, onnx_path=baseline_onnx_path,
     )
     try:
-        candidate = api.StreamingAnalyzer.load(
-            profile="medium",
-            model_path=str(candidate_model),
-            expected_sha256=candidate_sha256,
-            config=cfg,
+        candidate = _load_shadow_analyzer(
+            api, model_path=candidate_model, expected_sha256=candidate_sha256,
+            cfg=stream_config, onnx_path=candidate_onnx_path,
         )
         try:
             return compare_models_on_audio(
@@ -430,10 +486,10 @@ def format_shadow_report(report: Mapping[str, object]) -> str:
     lines = [
         "# SER Staging Shadow Comparison (Read-Only)",
         "",
-        f"- **Baseline:** `{report['baseline_model']}`",
-        f"- **Candidate:** `{report['candidate_model']}`",
+        f"- **Baseline:** `{report['baseline_model']}` ({report['baseline_analyzer_kind']})",
+        f"- **Candidate:** `{report['candidate_model']}` ({report['candidate_analyzer_kind']})",
         (
-            f"- **StreamConfig:** `frame_mode={cfg['frame_mode']}`, "
+            f"- **Framing:** `frame_mode={cfg['frame_mode']}`, "
             f"`silence_rms_dbfs={cfg['silence_rms_dbfs']}`, "
             f"`pause={cfg['phrase_pause_hops']}`, "
             f"`min_active={cfg['phrase_min_active_hops']}`, "
@@ -447,7 +503,7 @@ def format_shadow_report(report: Mapping[str, object]) -> str:
         f"| `ok` turns | `{base['ok_turns']}` | `{cand['ok_turns']}` |",
         f"| `sad + fearful` share (of `ok`) | `{base['sad_fear_rate']}` | `{cand['sad_fear_rate']}` |",
         f"| Mean phrases / turn | `{base['mean_phrases_per_turn']}` | `{cand['mean_phrases_per_turn']}` |",
-        f"| Stream latency p50 / p95 (ms) | `{base['latency_ms_p50']} / {base['latency_ms_p95']}` | `{cand['latency_ms_p50']} / {cand['latency_ms_p95']}` |",
+        f"| Scoring latency p50 / p95 (ms) | `{base['latency_ms_p50']} / {base['latency_ms_p95']}` | `{cand['latency_ms_p50']} / {cand['latency_ms_p95']}` |",
         f"| Raw labels | `{base['label_counts']}` | `{cand['label_counts']}` |",
         f"| Steady-bucket (`calm+neutral -> steady`) | `{base['steady_bucket_counts']}` | `{cand['steady_bucket_counts']}` |",
         "",
@@ -461,15 +517,17 @@ def format_shadow_report(report: Mapping[str, object]) -> str:
 
 def _main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Read-only staging shadow comparison of two streaming SER .ser models."
+        description="Read-only staging shadow comparison of two SER .ser models."
     )
     parser.add_argument("--db", type=Path, required=True, help="Path to therapy-v2.db (opened read-only).")
     parser.add_argument("--data-dir", type=Path, default=None, help="Base dir for relative audio_path rows.")
     parser.add_argument("--baseline-model", type=Path, required=True, help="Baseline .ser artifact path.")
+    parser.add_argument("--baseline-onnx-path", type=Path)
     parser.add_argument("--baseline-sha256", default=None, help="Optional expected SHA-256 for baseline.")
     parser.add_argument("--candidate-model", type=Path, required=True, help="Candidate .ser artifact path.")
+    parser.add_argument("--candidate-onnx-path", type=Path)
     parser.add_argument("--candidate-sha256", default=None, help="Optional expected SHA-256 for candidate.")
-    parser.add_argument("--frame-mode", choices=("hop", "phrase"), default="phrase")
+    parser.add_argument("--frame-mode", choices=("hop", "window", "phrase"), default="phrase")
     parser.add_argument("--silence-rms-dbfs", type=float, default=-45.0)
     parser.add_argument("--phrase-pause-hops", type=int, default=2)
     parser.add_argument("--phrase-min-active-hops", type=int, default=4)
@@ -493,7 +551,9 @@ def _main(argv: Sequence[str] | None = None) -> int:
         baseline_model=args.baseline_model,
         candidate_model=args.candidate_model,
         baseline_sha256=args.baseline_sha256,
+        baseline_onnx_path=args.baseline_onnx_path,
         candidate_sha256=args.candidate_sha256,
+        candidate_onnx_path=args.candidate_onnx_path,
         stream_config=cfg,
     )
     if args.json_out is not None:

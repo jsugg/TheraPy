@@ -133,8 +133,23 @@ def main() -> int:
             "worker_nice": 0,
             "worker_start_timeout_s": options["start_timeout_s"],
         }
-        if "schema_version" in inspect.signature(AnalysisConfig).parameters:
+        params = inspect.signature(AnalysisConfig).parameters
+        accepts_kwargs = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if accepts_kwargs or "schema_version" in params:
             config_kwargs["schema_version"] = "ser.utterance/v3"
+        framing = {
+            "frame_mode": options.get("frame_mode") or options.get("stream_frame_mode"),
+            "silence_rms_dbfs": options.get("silence_rms_dbfs"),
+            "phrase_pause_hops": options.get("phrase_pause_hops"),
+            "phrase_min_active_hops": options.get("phrase_min_active_hops"),
+            "phrase_max_hops": options.get("phrase_max_hops"),
+        }
+        for key, value in framing.items():
+            if value is None:
+                continue
+            if not accepts_kwargs and key not in params:
+                raise ValueError(f"Installed ser AnalysisConfig does not support {key!r}")
+            config_kwargs[key] = value
         analyzer = UtteranceAnalyzer.load(
             profile=options["profile"],
             model_path=options.get("model_path"),

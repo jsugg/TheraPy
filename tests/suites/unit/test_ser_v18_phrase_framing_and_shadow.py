@@ -2,23 +2,34 @@
 
 from __future__ import annotations
 
+import importlib
+import io
 import json
+import os
 import sqlite3
 import sys
 import types
 import wave
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
+from unittest.mock import Mock
 
 import numpy as np
 import numpy.typing as npt
 import pytest
 
 from tests.utils.fake_ser import ser_record
-from therapy.perception import ser_adapter, ser_streaming, ser_supervisor
+from therapy.perception import (
+    ser_adapter,
+    ser_child,
+    ser_shadow,
+    ser_streaming,
+    ser_supervisor,
+)
 from therapy.perception.ser_shadow import (
     DEFAULT_SHADOW_STREAM_CONFIG,
+    ShadowStreamConfig,
     ShadowTurnInput,
     compare_models_on_audio,
     format_shadow_report,
@@ -458,3 +469,363 @@ def test_withheld_phrase_scores_survive_finalize_without_becoming_accepted_label
     assert summary["withheld_confidence"] == 0.75
     assert cast(dict[str, object], report["candidate"])["label_counts"] == {}
     assert cast(dict[str, object], report["agreement"])["both_ok_turns"] == 0
+
+
+@dataclass(frozen=True)
+class _LegacyAnalysisConfig:
+    min_duration_s: float
+    max_duration_s: float
+    isolation: str
+    max_threads: int
+    timeout_floor_s: float = 10.0
+    timeout_per_audio_second: float = 2.0
+    worker_start_timeout_s: float = 60.0
+    worker_nice: int = 5
+    silence_rms_dbfs: float = -60.0
+
+
+_PHRASE: dict[str, Any] = {
+    "frame_mode": "phrase",
+    "silence_rms_dbfs": -45.0,
+    "phrase_pause_hops": 2,
+    "phrase_min_active_hops": 4,
+    "phrase_max_hops": 20,
+}
+
+
+def _analysis_config(**kwargs: object) -> dict[str, object]:
+    return kwargs
+
+
+def _child_options(tmp_path: Path, **options: object) -> dict[str, Any]:
+    env = {
+        "THERAPY_SER_PYTHON": sys.executable,
+        "THERAPY_SER_CACHE_DIR": str(tmp_path / "cache"),
+        "THERAPY_DATA_DIR": str(tmp_path / "data"),
+        **{f"THERAPY_SER_{key.upper()}": str(value) for key, value in options.items()},
+    }
+    analyser = ser_adapter.analyser_from_environment(env)
+    assert isinstance(analyser, ser_adapter.SubprocessAnalyser)
+    return json.loads(analyser._command[-1])  # pyright: ignore[reportPrivateUsage]
+
+
+def test_analyser_explicit_options_override_environment(tmp_path: Path) -> None:
+    analyser = ser_adapter.analyser_from_environment(
+        {
+            "THERAPY_SER_PYTHON": sys.executable,
+            "THERAPY_SER_CACHE_DIR": str(tmp_path / "cache"),
+            "THERAPY_SER_FRAME_MODE": "window",
+        },
+        **_PHRASE,
+    )
+    assert isinstance(analyser, ser_adapter.SubprocessAnalyser)
+    options = json.loads(analyser._command[-1])  # pyright: ignore[reportPrivateUsage]
+    assert {key: options[key] for key in _PHRASE} == _PHRASE
+
+
+def test_window_setting_reaches_child(tmp_path: Path) -> None:
+    assert _child_options(tmp_path, frame_mode="window")["frame_mode"] == "window"
+
+
+def test_subprocess_phrase_options_are_opt_in(tmp_path: Path) -> None:
+    defaults = _child_options(tmp_path)
+    assert not defaults.keys() & _PHRASE.keys()
+    assert _child_options(tmp_path, **_PHRASE) == {**defaults, **_PHRASE}
+
+
+@pytest.mark.parametrize("mode_key", ["frame_mode", "stream_frame_mode", "legacy"])
+def test_ser_child_phrase_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode_key: str
+) -> None:
+    options = {**_child_options(tmp_path), **_PHRASE}
+    if mode_key == "stream_frame_mode":
+        options[mode_key] = options.pop("frame_mode")
+    load = Mock()
+    api = types.SimpleNamespace(
+        AnalysisConfig=_LegacyAnalysisConfig
+        if mode_key == "legacy"
+        else _analysis_config,
+        AnalysisModelUnavailableError=LookupError,
+        AnalysisUsageError=ValueError,
+        UtteranceAnalyzer=types.SimpleNamespace(load=load),
+    )
+    monkeypatch.setitem(sys.modules, "ser.api", api)
+    protocol = io.StringIO()
+    child_os = types.SimpleNamespace(**vars(os))
+    child_os.environ = {}
+    child_os.dup = Mock()
+    child_os.dup2 = Mock()
+    child_os.fdopen = Mock(return_value=protocol)
+    child_os.killpg = Mock()
+    monkeypatch.setattr(ser_child, "os", child_os)
+    monkeypatch.setattr(
+        ser_child,
+        "sys",
+        types.SimpleNamespace(
+            argv=["ser_child.py", json.dumps(options)], stdin=io.StringIO()
+        ),
+    )
+    monkeypatch.setattr(ser_child, "arm_owner_death_signal", Mock())
+    monkeypatch.setattr(ser_child, "_lower_the_workers", Mock(return_value={}))
+    with (tmp_path / "lock").open("wb") as lock:
+        child_os.open = Mock(return_value=lock.fileno())
+        result = ser_child.main()
+    if mode_key == "legacy":
+        assert result == 3
+        assert json.loads(protocol.getvalue()) == {
+            "ready": False,
+            "error": "model_load",
+        }
+        load.assert_not_called()
+    else:
+        assert result == 0
+        config = load.call_args.kwargs["config"]
+        assert {key: config[key] for key in _PHRASE} == _PHRASE
+        assert config["schema_version"] == "ser.utterance/v3"
+
+
+class _ModelLoadError(Exception):
+    pass
+
+
+@pytest.fixture
+def parakeet_api(monkeypatch: pytest.MonkeyPatch) -> types.SimpleNamespace:
+    api = types.SimpleNamespace(
+        AnalysisModelLoadError=_ModelLoadError,
+        StreamConfig=_V18StreamConfig,
+        StreamingAnalyzer=types.SimpleNamespace(
+            load=Mock(
+                side_effect=_ModelLoadError(
+                    "StreamingAnalyzer requires a streaming model artifact (got onnx-fastconformer-int8)"
+                )
+            )
+        ),
+        AnalysisConfig=_analysis_config,
+        UtteranceAnalyzer=types.SimpleNamespace(load=Mock()),
+    )
+    monkeypatch.setitem(sys.modules, "ser.api", api)
+    monkeypatch.setattr(
+        "therapy.observability.inference_loads.install_inference_session_observer",
+        lambda: None,
+    )
+    monkeypatch.delenv("SER_STREAM_FRONTEND_ONNX_PATH", raising=False)
+    monkeypatch.delenv("SER_STREAM_STEP_ONNX_PATH", raising=False)
+    monkeypatch.setenv("SER_MEDIUM_ONNX_PATH", "original.onnx")
+    return api
+
+
+def test_parakeet_fallback_preserves_phrase_config(
+    parakeet_api: types.SimpleNamespace,
+) -> None:
+    options = {**_PHRASE, "model_path": "parakeet.ser", "start_timeout_s": 41}
+    options["stream_frame_mode"] = options.pop("frame_mode")
+    stream, batch, close = ser_streaming.load_ser_analyzers(options)
+    assert stream is None
+    assert batch is not None
+    close()
+    parakeet_api.StreamingAnalyzer.load.assert_called_once()
+    config = parakeet_api.UtteranceAnalyzer.load.call_args.kwargs["config"]
+    assert {key: config[key] for key in _PHRASE} == _PHRASE
+    assert config["schema_version"] == "ser.utterance/v3"
+    assert config["worker_start_timeout_s"] == 41
+
+
+def test_window_skips_streaming(
+    parakeet_api: types.SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    options = {"model_path": "parakeet.ser", "stream_frame_mode": "window"}
+    _, batch, close = ser_streaming.load_ser_analyzers(options)
+    assert batch is not None
+    close()
+    parakeet_api.StreamingAnalyzer.load.assert_not_called()
+    assert (
+        parakeet_api.UtteranceAnalyzer.load.call_args.kwargs["config"]["frame_mode"]
+        == "window"
+    )
+    monkeypatch.setenv("SER_STREAM_STEP_ONNX_PATH", "step.onnx")
+    with pytest.raises(ValueError, match="only valid for UtteranceAnalyzer"):
+        ser_streaming.load_ser_analyzers(options)
+
+
+def test_batch_rejects_hop_mode(parakeet_api: types.SimpleNamespace) -> None:
+    with pytest.raises(ValueError, match="hop"):
+        ser_streaming.load_ser_analyzers({"stream_frame_mode": "hop"})
+    parakeet_api.UtteranceAnalyzer.load.assert_not_called()
+
+
+def test_legacy_batch_rejects_explicit_phrase_mode(
+    parakeet_api: types.SimpleNamespace,
+) -> None:
+    parakeet_api.AnalysisConfig = _LegacyAnalysisConfig
+    with pytest.raises(ValueError, match="frame_mode"):
+        ser_streaming.load_ser_analyzers({"stream_frame_mode": "phrase"})
+    with pytest.raises(ValueError, match="frame_mode"):
+        run_shadow_comparison(
+            [], baseline_model=Path("a.ser"), candidate_model=Path("b.ser")
+        )
+    parakeet_api.UtteranceAnalyzer.load.assert_not_called()
+
+
+def test_shadow_mixed_analyzers(
+    tmp_path: Path, parakeet_api: types.SimpleNamespace
+) -> None:
+    pcm = np.tile(np.array([-32768, 0, 16384, 32767], dtype=np.int16), 4000)
+    wav = tmp_path / "turn.wav"
+    _write_wav(wav, pcm)
+    turns = [ShadowTurnInput(i, "s", lang, wav) for i, lang in enumerate(("pt", "en"))]
+    baseline = _RecordingAnalyzer(None, Mock(return_value=ser_record()))
+    stream_load = parakeet_api.StreamingAnalyzer.load
+    stream_load.side_effect = [baseline, stream_load.side_effect]
+    candidate = Mock(spec=["analyze", "close"])
+    candidate.analyze.return_value = ser_record(top_label="happy")
+
+    def load(**kwargs: Any) -> object:
+        assert os.environ["SER_MEDIUM_ONNX_PATH"] == "dyn.onnx"
+        assert kwargs["expected_sha256"] == "b" * 64
+        config = kwargs["config"]
+        assert {key: config[key] for key in _PHRASE} == _PHRASE
+        assert config["schema_version"] == "ser.utterance/v3"
+        assert config["isolation"] == "inline"
+        return candidate
+
+    parakeet_api.UtteranceAnalyzer.load.side_effect = load
+    report = run_shadow_comparison(
+        turns,
+        baseline_model=Path("stream.ser"),
+        candidate_model=Path("parakeet.ser"),
+        candidate_onnx_path=Path("dyn.onnx"),
+        candidate_sha256="b" * 64,
+    )
+    assert os.environ["SER_MEDIUM_ONNX_PATH"] == "original.onnx"
+    assert report["baseline_analyzer_kind"] == "streaming"
+    assert report["candidate_analyzer_kind"] == "utterance"
+    assert cast(dict[str, object], report["agreement"])["both_ok_turns"] == 2
+    assert cast(dict[str, object], report["candidate"])["label_counts"] == {"happy": 2}
+    rendered = format_shadow_report(report)
+    assert "streaming" in rendered
+    assert "utterance" in rendered
+    assert baseline.closed
+    assert len(baseline.sessions) == 2
+    candidate.close.assert_called_once()
+    assert candidate.analyze.call_count == 2
+    for call, turn in zip(candidate.analyze.call_args_list, turns, strict=True):
+        assert call.kwargs == {"sample_rate_hz": 16_000, "language": turn.language}
+        assert call.args[0].dtype == np.float32
+        np.testing.assert_array_equal(
+            call.args[0], pcm.astype(np.float32) / np.float32(32768)
+        )
+
+
+@pytest.mark.parametrize("mode", ["window", "phrase"])
+def test_shadow_restores_unset_path_on_load_failure(
+    parakeet_api: types.SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: Literal["window", "phrase"],
+) -> None:
+    monkeypatch.delenv("SER_MEDIUM_ONNX_PATH")
+
+    def fail(**kwargs: Any) -> None:
+        assert os.environ["SER_MEDIUM_ONNX_PATH"] == "base.onnx"
+        assert kwargs["config"]["frame_mode"] == mode
+        raise _ModelLoadError("bad digest")
+
+    parakeet_api.UtteranceAnalyzer.load.side_effect = fail
+    with pytest.raises(_ModelLoadError, match="bad digest"):
+        run_shadow_comparison(
+            [],
+            baseline_model=Path("base.ser"),
+            candidate_model=Path("candidate.ser"),
+            baseline_onnx_path=Path("base.onnx"),
+            stream_config=ShadowStreamConfig(frame_mode=mode),
+        )
+    assert "SER_MEDIUM_ONNX_PATH" not in os.environ
+    assert parakeet_api.StreamingAnalyzer.load.call_count == (
+        0 if mode == "window" else 1
+    )
+
+
+def test_shadow_cli_window_and_onnx_paths(
+    monkeypatch: pytest.MonkeyPatch, parakeet_api: types.SimpleNamespace
+) -> None:
+    paths: list[str] = []
+
+    def load(**kwargs: Any) -> object:
+        assert kwargs["config"]["frame_mode"] == "window"
+        paths.append(os.environ["SER_MEDIUM_ONNX_PATH"])
+        return Mock(spec=["analyze", "close"])
+
+    parakeet_api.UtteranceAnalyzer.load.side_effect = load
+    monkeypatch.setattr(ser_shadow, "read_turn_audio_manifest", Mock(return_value=[]))
+    assert (
+        ser_shadow._main(  # pyright: ignore[reportPrivateUsage]
+            [
+                "--db",
+                "turns.db",
+                "--frame-mode",
+                "window",
+                "--baseline-model",
+                "base.ser",
+                "--candidate-model",
+                "candidate.ser",
+                "--baseline-onnx-path",
+                "base.onnx",
+                "--candidate-onnx-path",
+                "candidate.onnx",
+            ]
+        )
+        == 0
+    )
+    assert paths == ["base.onnx", "candidate.onnx"]
+    assert os.environ["SER_MEDIUM_ONNX_PATH"] == "original.onnx"
+    parakeet_api.StreamingAnalyzer.load.assert_not_called()
+
+
+def test_shadow_hop_maps_to_window_without_streaming_api(
+    parakeet_api: types.SimpleNamespace,
+) -> None:
+    parakeet_api.StreamingAnalyzer = None
+    parakeet_api.UtteranceAnalyzer.load.return_value = Mock(spec=["analyze", "close"])
+    report = run_shadow_comparison(
+        [],
+        baseline_model=Path("a.ser"),
+        candidate_model=Path("b.ser"),
+        stream_config=ShadowStreamConfig(frame_mode="hop"),
+    )
+    assert (
+        report["baseline_analyzer_kind"]
+        == report["candidate_analyzer_kind"]
+        == "utterance"
+    )
+    assert (
+        parakeet_api.UtteranceAnalyzer.load.call_args.kwargs["config"]["frame_mode"]
+        == "window"
+    )
+
+
+def test_shadow_propagates_stream_digest_error(
+    parakeet_api: types.SimpleNamespace,
+) -> None:
+    parakeet_api.StreamingAnalyzer.load.side_effect = _ModelLoadError("bad digest")
+    with pytest.raises(_ModelLoadError, match="bad digest"):
+        run_shadow_comparison(
+            [],
+            baseline_model=Path("a.ser"),
+            candidate_model=Path("b.ser"),
+            baseline_onnx_path=Path("base.onnx"),
+        )
+    parakeet_api.UtteranceAnalyzer.load.assert_not_called()
+    assert os.environ["SER_MEDIUM_ONNX_PATH"] == "original.onnx"
+
+
+def test_installed_ser_parakeet_phrase_contract() -> None:
+    pytest.importorskip("ser", reason="requires the emotion extra")
+    api = importlib.import_module("ser.api")
+    config = api.AnalysisConfig(**_PHRASE)
+    assert {key: getattr(config, key) for key in _PHRASE} == _PHRASE
+    graphs = importlib.import_module("ser._internal.repr.onnx_fastconformer")
+    assert any(
+        graph.sha256
+        == "4e20e4f7d6f038672a797f7e900189bc6fe7cbc91d2d52d87b8b80d56eceb741"
+        for group in graphs.PINNED_FASTCONFORMER_ONNX_ALTERNATES.values()
+        for graph in group
+    )

@@ -627,7 +627,7 @@ def _is_profile_mismatch_error(api: Any, exc: BaseException) -> bool:
     )
 
 
-_OPTIONAL_STREAM_FIELDS: tuple[tuple[str, str], ...] = (
+_FRAMING_FIELDS: tuple[tuple[str, str], ...] = (
     ("stream_frame_mode", "frame_mode"),
     ("silence_rms_dbfs", "silence_rms_dbfs"),
     ("phrase_pause_hops", "phrase_pause_hops"),
@@ -636,26 +636,49 @@ _OPTIONAL_STREAM_FIELDS: tuple[tuple[str, str], ...] = (
 )
 
 
-def _stream_config_kwargs(
-    config_cls: Any, common: Mapping[str, Any], options: Mapping[str, Any], *, limit: int
+def _framing_kwargs(
+    config_cls: Any, options: Mapping[str, Any], *, utterance: bool
 ) -> dict[str, Any]:
-    """Build StreamConfig kwargs, failing closed if an explicit v1.8 option is unsupported."""
-    kwargs: dict[str, Any] = {**common, "max_concurrent_streams": limit}
-    sig = inspect.signature(config_cls)
-    accepts_var_kw = any(
-        param.kind is inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
-    )
-    for opt_key, cfg_key in _OPTIONAL_STREAM_FIELDS:
+    params = inspect.signature(config_cls).parameters
+    accepts_kwargs = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs: dict[str, Any] = {}
+    if utterance and (accepts_kwargs or "schema_version" in params):
+        kwargs["schema_version"] = "ser.utterance/v3"
+    for opt_key, cfg_key in _FRAMING_FIELDS:
         value = options.get(opt_key)
         if value is None:
             continue
-        if not accepts_var_kw and cfg_key not in sig.parameters:
-            raise ValueError(
-                f"Installed ser StreamConfig does not support {cfg_key!r}; "
-                "upgrade ser to feat/v18-stream-phrase-frames (56b20a42) or unset the option."
-            )
+        if not accepts_kwargs and cfg_key not in params:
+            name = "AnalysisConfig" if utterance else "StreamConfig"
+            raise ValueError(f"Installed ser {name} does not support {cfg_key!r}")
         kwargs[cfg_key] = value
     return kwargs
+
+
+def _stream_config_kwargs(
+    config_cls: Any, common: Mapping[str, Any], options: Mapping[str, Any], *, limit: int
+) -> dict[str, Any]:
+    if options.get("stream_frame_mode") == "window":
+        raise ValueError("frame_mode='window' is only valid for UtteranceAnalyzer")
+    return {
+        **common,
+        "max_concurrent_streams": limit,
+        **_framing_kwargs(config_cls, options, utterance=False),
+    }
+
+
+def _analysis_config_kwargs(
+    config_cls: Any, common: Mapping[str, Any], options: Mapping[str, Any]
+) -> dict[str, Any]:
+    if options.get("stream_frame_mode") == "hop":
+        raise ValueError("frame_mode='hop' is only valid for StreamingAnalyzer")
+    return {
+        **common,
+        "timeout_floor_s": options.get("timeout_floor_s", 10.0),
+        "timeout_per_audio_second": options.get("timeout_per_audio_second", 2.0),
+        "worker_start_timeout_s": options.get("start_timeout_s", 120.0),
+        **_framing_kwargs(config_cls, options, utterance=True),
+    }
 
 
 def load_ser_analyzers(
@@ -691,6 +714,13 @@ def load_ser_analyzers(
         and config is not None
         and (not profile_configured or batch_profile == "medium")
     )
+    if options.get("stream_frame_mode") == "window":
+        if stream_configured:
+            raise ValueError(
+                "THERAPY_SER_FRAME_MODE='window' is only valid for UtteranceAnalyzer, not streaming SER"
+            )
+        if has_batch:
+            try_stream = False
     if try_stream and model_path is None:
         if stream_configured:
             raise ValueError(
@@ -734,17 +764,9 @@ def load_ser_analyzers(
                 analyzer.close()
                 raise
             return analyzer, None, analyzer.close
-    analysis_kwargs: dict[str, Any] = {
-        **common,
-        "timeout_floor_s": options.get("timeout_floor_s", 10.0),
-        "timeout_per_audio_second": options.get("timeout_per_audio_second", 2.0),
-        "worker_start_timeout_s": options.get("start_timeout_s", 120.0),
-    }
-    if "schema_version" in inspect.signature(api.AnalysisConfig).parameters:
-        analysis_kwargs["schema_version"] = "ser.utterance/v3"
     batch = api.UtteranceAnalyzer.load(
         **batch_args,
-        config=api.AnalysisConfig(**analysis_kwargs),
+        config=api.AnalysisConfig(**_analysis_config_kwargs(api.AnalysisConfig, common, options)),
     )
     return None, batch, batch.close
 

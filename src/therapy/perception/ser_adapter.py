@@ -437,7 +437,7 @@ def _opt_frame_mode(value: str | None) -> tuple[bool, str | None]:
     if not value or not value.strip():
         return True, None
     mode = value.strip().lower()
-    return (True, mode) if mode in {"hop", "phrase"} else (False, None)
+    return (True, mode) if mode in {"hop", "window", "phrase"} else (False, None)
 
 
 def _inside(path: Path, root: Path) -> bool:
@@ -519,9 +519,26 @@ def analyser_settings(env: Mapping[str, str]) -> AnalyserSettings | None:
     )
 
 
-def analyser_from_environment(env: Mapping[str, str]) -> Analyser:
+def analyser_from_environment(
+    env: Mapping[str, str],
+    *,
+    frame_mode: str | None = None,
+    silence_rms_dbfs: float | None = None,
+    phrase_pause_hops: int | None = None,
+    phrase_min_active_hops: int | None = None,
+    phrase_max_hops: int | None = None,
+) -> Analyser:
     """Standalone batch analyser for the measurement and reanalysis tools."""
-    settings = analyser_settings(env)
+    overrides = {
+        "THERAPY_SER_FRAME_MODE": frame_mode,
+        "THERAPY_SER_SILENCE_RMS_DBFS": silence_rms_dbfs,
+        "THERAPY_SER_PHRASE_PAUSE_HOPS": phrase_pause_hops,
+        "THERAPY_SER_PHRASE_MIN_ACTIVE_HOPS": phrase_min_active_hops,
+        "THERAPY_SER_PHRASE_MAX_HOPS": phrase_max_hops,
+    }
+    settings = analyser_settings(
+        {**env, **{k: str(v) for k, v in overrides.items() if v is not None}}
+    )
     if settings is None:
         return _Unavailable(_count(env.get("THERAPY_SER_MAX_THREADS"), 2) or 2)
     return SubprocessAnalyser(
@@ -535,6 +552,11 @@ def analyser_from_environment(env: Mapping[str, str]) -> Analyser:
         max_threads=settings.max_threads,
         start_timeout_s=settings.start_timeout_s,
         cache_dir=settings.cache_dir,
+        frame_mode=settings.stream_frame_mode,
+        silence_rms_dbfs=settings.silence_rms_dbfs,
+        phrase_pause_hops=settings.phrase_pause_hops,
+        phrase_min_active_hops=settings.phrase_min_active_hops,
+        phrase_max_hops=settings.phrase_max_hops,
     )
 
 
@@ -971,7 +993,19 @@ class SubprocessAnalyser:
         restart_after_s: float = 30.0,
         max_restart_after_s: float = 900.0,
         env: Mapping[str, str] | None = None,
+        frame_mode: str | None = None,
+        silence_rms_dbfs: float | None = None,
+        phrase_pause_hops: int | None = None,
+        phrase_min_active_hops: int | None = None,
+        phrase_max_hops: int | None = None,
     ) -> None:
+        framing = {
+            "frame_mode": frame_mode,
+            "silence_rms_dbfs": silence_rms_dbfs,
+            "phrase_pause_hops": phrase_pause_hops,
+            "phrase_min_active_hops": phrase_min_active_hops,
+            "phrase_max_hops": phrase_max_hops,
+        }
         self._command = [
             python,
             str(CHILD_SCRIPT),
@@ -988,6 +1022,7 @@ class SubprocessAnalyser:
                     "owner_pid": os.getpid(),
                     "timeout_floor_s": timeout_floor_s,
                     "timeout_per_audio_second": timeout_per_audio_second,
+                    **{k: v for k, v in framing.items() if v is not None},
                 }
             ),
         ]
