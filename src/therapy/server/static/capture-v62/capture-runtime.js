@@ -173,11 +173,11 @@ export class CaptureRuntime {
     for (const graph of this.#graphs) graph.cutoff(options);
   }
 
-  // A conversation boundary: every parked drain ends by default; pass
-  // `{departing: false}` only when preserving a released turn's tail across a non-ending step.
-  cutoffParked({departing = true} = {}) {
+  // A conversation boundary: a hidden page's drain ends; the live graph keeps its stop protocol,
+  // and so does a released turn's tail once the page is visible again.
+  cutoffParked() {
     for (const graph of this.#graphs) {
-      if (graph.parked && (departing || !graph.hasReleasedTurn)) graph.cutoff();
+      if (graph.parked && (document.hidden || !graph.hasReleasedTurn)) graph.cutoff();
     }
   }
 

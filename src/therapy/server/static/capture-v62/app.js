@@ -3904,7 +3904,7 @@ function disconnectConversation(
   } = {},
 ) {
   if (cancelPending) cancelConnectionAttempt();
-  if (conversationEnded && cutParked) captureRuntime?.cutoffParked({departing: true});
+  if (conversationEnded && cutParked) captureRuntime?.cutoffParked();
   const connection = pc;
   const peerId = peerConnectionId;
   // Released first, so a turn still stopping is on the wire and named below.
