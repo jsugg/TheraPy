@@ -52,6 +52,8 @@ VOICE_PARITY_EXACT_PATHS: frozenset[str] = frozenset({
     "tests/care/reload/test_care_graceful_reload.py",
     "tests/scripts/pre_push_voice_gate.py",
     "tests/utils/voice_parity_plugin.py",
+    "tests/suites/e2e/outage_server.py",
+    "tests/suites/e2e/test_an_outage_is_repaired_quietly_and_loses_nothing.py",
     "tests/suites/e2e/test_voice_production_parity_e2e.py",
     "tests/suites/integration/test_accounts_voice_channel_lock.py",
     "tests/suites/integration/test_voice_production_parity.py",

@@ -15,26 +15,24 @@ _REQUIRED_CASES = (
     "same-lease retry after incomplete PCM and 503 fallback recovers both turns byte-exact",
     "a released draft waits for the same conversation's streaming receipt",
 )
+_RUNNER = Path(__file__).with_name("ordered-dispatch.test.mjs")
 
 
-def _run_dispatch(*, pre_push: bool = False) -> None:
+def _run_pre_push() -> None:
     node, _ = compute_driver_executable()
-    runner = Path(__file__).with_name("ordered-dispatch.test.mjs")
-    cases: dict[str, Path] = dict.fromkeys(_REQUIRED_CASES, runner)
-    options: list[str] = []
-    if pre_push:
-        cases["a cold native hold recovers a leading 200 ms sourceGap that arrived before native-first-pcm"] = (
-            runner.parent.parent / "dom/capture_native_cold_opening.mjs"
-        )
-        transport = runner.with_name("voice-stream-transport.test.mjs")
-        cases["repeated synchronous send exceptions on turn_begin exhaust reconnect backoff instead of storming"] = transport
-        for failure in ("pcm", "turn_end", "disconnect"):
-            cases[f"resuming without progress after {failure} exhausts the retry budget"] = transport
-        pattern = "|".join(re.escape(case) for case in cases)
-        options.append(f"--test-name-pattern=^({pattern})$")
+    cases: dict[str, Path] = dict.fromkeys(_REQUIRED_CASES, _RUNNER)
+    cases["a cold native hold recovers a leading 200 ms sourceGap that arrived before native-first-pcm"] = (
+        _RUNNER.parent.parent / "dom/capture_native_cold_opening.mjs"
+    )
+    transport = _RUNNER.with_name("voice-stream-transport.test.mjs")
+    cases["repeated synchronous send exceptions on turn_begin exhaust reconnect backoff instead of storming"] = transport
+    for failure in ("pcm", "turn_end", "disconnect"):
+        cases[f"resuming without progress after {failure} exhausts the retry budget"] = transport
+    pattern = "|".join(re.escape(case) for case in cases)
     result = subprocess.run(
-        [node, "--test", "--test-reporter=tap", *options, *map(str, dict.fromkeys(cases.values()))],
-        cwd=runner.parents[3],
+        [node, "--test", "--test-reporter=tap", f"--test-name-pattern=^({pattern})$",
+         *map(str, dict.fromkeys(cases.values()))],
+        cwd=_RUNNER.parents[3],
         capture_output=True,
         text=True,
         timeout=120,
@@ -49,8 +47,10 @@ def _run_dispatch(*, pre_push: bool = False) -> None:
 
 
 def test_ordered_dispatch_preserves_capture_mode_on_voice_upload() -> None:
-    _run_dispatch()
+    from tests.utils.node_contract import check_node_tests
+
+    check_node_tests(_RUNNER, 32, required=_REQUIRED_CASES, cwd=_RUNNER.parents[3], timeout=120)
 
 
 if __name__ == "__main__":
-    _run_dispatch(pre_push=True)
+    _run_pre_push()
