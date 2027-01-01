@@ -2,6 +2,20 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2027-01-01 · Android lost speech and replies across app switches
+
+Three exchanges failed on the installed staging app with app lock and Push enabled. The first hands-free reply produced a notification while the owner was away. A long hold ended mid-sentence in the accepted PCM, its upload disconnected, and the spoken answer waited for a second return. A later hands-free message reached the server only on return. Switching away during its reply produced a gap, a skip, repeated words and a level change. Matching intake and archive digests rule out a change to the accepted PCM during storage. The recording does not establish where the microphone lost words or which device route changed.
+
+| Regression | What to verify |
+| --- | --- |
+| `test_hide_checkpoint_does_not_invalidate_a_released_turn` | Hide after release and before the last buffers arrive. The real worker must publish the whole numbered signal once, including the 20 ms tail, before the 11 s fallback. |
+| `test_hidden_recording_keeps_checkpointing_new_speech` | The immediate save on hide leaves periodic recovery running for speech that follows. |
+| `test_android_release_and_immediate_hide_keep_one_audio_session` | On both capture paths, retain the existing Android audio session through release and return, disable the manual input, detach the sender and stop the track on lock. |
+| `test_hidden_delayed_reply_is_heard_without_a_data_channel_landing` | Return the words first and the audio on a later read. Switch back mid-reply, deliver the late peer event and hide again. Decode all 40 positions in order with a single start. |
+| `test_delayed_hidden_reply_cannot_follow_the_owner_to_another_view` | A lock, conversation switch or transcript restore ends the lookup, even when the same row numbers reappear. |
+
+**Physical review remains open.** Repeat the five-minute sequence on installed Android and iPhone and in their browsers. Use a real microphone and an independent recording of speaker or headset output at fixed volume. Speak numbered phrases before, during and after switching to another app in hands-free. Release a 33 s hold on the final word and switch immediately. Send text and wait outside the app for a delayed reply. Switch again mid-reply and return during playback. Repeat with Push off, app lock on and off, and a dropped live channel. On desktop also switch tabs mid-latch and stop on return. Compare the final stored audio and device output with the sources. Require every phrase once, correct durations, automatic playback before return, no missing or repeated blocks, no volume step and no replay on return. Verify mute, stop and actual lock remain effective. A notification, a live track or a playback event alone cannot pass this check.
+
 ## 2027-01-01: Closing hands-free before silence-endpoint dropped everything the user already said
 
 On production Android, speaking in hands-free mode and closing the fullscreen listening view (`#focus-exit` / `Escape` / `setHandsFree(false)`) before the 1.2 s silence endpoint fired sent `voice.floor_release(reason="cancelled")` and an empty `audio_turn(end, held_bytes=0)` (`turn_admission_sent: rejected, reason=empty`), silently dropping 7+ seconds of already-spoken speech even when followed immediately by a hold-to-talk message. All three voice docks (`capture-v62/voice-dock.js`, `capture-v62/worklet-dock.js`, `ui/voice-dock.js`) explicitly cancelled an active hands-free turn on close, `capture-v62/app.js` ended `userSpeaking` with `"cancelled"` and did not keep `localCaptureDemanded()` alive while a released turn drained its tail after switching to `pushToTalk`, and `TurnLedger.#release()` ignored `atUs` whenever `row.pressSample !== null` lacked a detector `releaseSample`.
