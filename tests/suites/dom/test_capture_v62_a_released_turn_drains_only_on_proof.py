@@ -20,7 +20,6 @@ from tests.suites.dom.capture_stop_timer import assert_stop_timer, observe_stop_
 from tests.suites.dom.harness import (
     CAPTURE_KIND_PARAMS,
     PIN_WORKLET_CAPTURE,
-    WORKLET_ONLY,
     AppHarness,
 )
 from tests.suites.dom.ledger_diag import install_ledger_diag
@@ -809,7 +808,6 @@ def _pin_render_stop(
     })()""")
 
 
-@WORKLET_ONLY
 @pytest.mark.parametrize("after_quanta", [12, 13], ids=["short-tail", "covered-tail"])
 def test_worklet_hidden_page_stops_the_released_clone_on_render_end(
     app: AppHarness, after_quanta: int,
@@ -857,7 +855,6 @@ def test_worklet_hidden_page_stops_the_released_clone_on_render_end(
     assert any(e["type"] == outcome for e in cast("list[dict[str, str]]", state["effects"])), state
 
 
-@WORKLET_ONLY
 @pytest.mark.parametrize("boundary", ["pagehide", "freeze"])
 def test_worklet_hard_boundary_stops_the_draining_clone_in_its_task(
     app: AppHarness, boundary: str,
@@ -878,7 +875,6 @@ def test_worklet_hard_boundary_stops_the_draining_clone_in_its_task(
     _assert_each_clone_stopped_once(_state(app))
 
 
-@WORKLET_ONLY
 @pytest.mark.parametrize("when", ["first-park", "after-a-normal-park"])
 def test_worklet_render_failure_stops_the_clone_at_once(app: AppHarness, when: str) -> None:
     if when == "first-park":
@@ -897,7 +893,6 @@ def test_worklet_render_failure_stops_the_clone_at_once(app: AppHarness, when: s
     assert not wire_turns(app)
 
 
-@WORKLET_ONLY
 def test_worklet_draining_clone_stops_without_a_worker_reply(app: AppHarness) -> None:
     _render_drain(app, stall_ms=3_000, then="window.__drain.liveBefore = window.__drain.clone.readyState;")
     assert app.page.evaluate("() => window.__drain.liveBefore") == "live"
@@ -905,7 +900,6 @@ def test_worklet_draining_clone_stops_without_a_worker_reply(app: AppHarness) ->
     assert 100 - 16 <= elapsed <= 250, ("clone still live past the render tail", elapsed, state)
 
 
-@WORKLET_ONLY
 def test_worklet_hidden_held_turn_stops_its_clone_and_keeps_the_prefix(app: AppHarness) -> None:
     app.page.add_init_script(_EXACT_RAMP_CONTEXT)
     _render_drain(app, stall_ms=600, release=False)
@@ -914,7 +908,6 @@ def test_worklet_hidden_held_turn_stops_its_clone_and_keeps_the_prefix(app: AppH
     assert 0 < elapsed <= 250, ("clone still live after the held turn hides", elapsed, state)
 
 
-@WORKLET_ONLY
 def test_worklet_replacement_source_never_supplies_the_old_turn(app: AppHarness) -> None:
     app.page.add_init_script(_EXACT_RAMP_CONTEXT)
     install_ledger_diag(app)

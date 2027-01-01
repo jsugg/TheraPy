@@ -20,6 +20,7 @@ from tests.suites.dom.ramp_microphone import (
     wire_turns,
 )
 from tests.suites.dom.render_relay import RENDER_RELAY, frame_turn_input
+from tests.suites.dom.scheduled_render_ramp import simulate_default_audio_rate
 from tests.suites.dom.sender_stability import (
     observe_native_microphone_clones,
     restore_hands_free_vad,
@@ -572,10 +573,10 @@ def test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture(
 
 
 
-@WORKLET_ONLY
 def test_worklet_stopping_and_current_turns_are_parked_in_original_order(
     app: AppHarness,
 ) -> None:
+    simulate_default_audio_rate(app, 16_000)
     _open_with_held_render_drafts(app)
     app.page.evaluate("""() => {
       captureRecoveryStore.stagePublication = () => new Promise(() => {});
@@ -602,8 +603,8 @@ def test_worklet_stopping_and_current_turns_are_parked_in_original_order(
 
 
 
-@WORKLET_ONLY
 def test_worklet_a_recovery_reply_cannot_finish_a_new_worklet_gesture(app: AppHarness) -> None:
+    simulate_default_audio_rate(app, 16_000)
     _open_with_held_render_drafts(app)
     first = _press_native(app)
     try:
@@ -963,8 +964,8 @@ def test_worklet_an_ended_source_attached_during_a_live_hold_is_deferred_and_can
 
 
 
-@WORKLET_ONLY
 def test_worklet_recovery_retires_sending_when_only_a_stopped_turn_is_parked(app: AppHarness) -> None:
+    simulate_default_audio_rate(app, 16_000)
     _open_with_held_render_drafts(app)
     turn = _press_native(app)
     try:

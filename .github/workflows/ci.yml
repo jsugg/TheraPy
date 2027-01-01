@@ -258,7 +258,12 @@ jobs:
         run: >-
           uv run --locked python -m pytest tests/suites/meta/test_ci_sharding.py
           tests/suites/meta/test_ci_test_priorities.py
-          tests/suites/meta/test_pre_push_paths.py -p no:cacheprovider -q
+          tests/suites/meta/test_pre_push_paths.py
+          tests/suites/meta/test_e2e_shards.py::test_the_shard_runner_reads_what_the_void_plugin_emits
+          tests/suites/meta/test_e2e_shards.py::test_a_precondition_void_shard_returns_98_and_names_its_kind
+          tests/suites/meta/test_e2e_shards.py::test_an_exit_98_the_runner_cannot_verify_reads_red
+          tests/suites/meta/test_e2e_shards.py::test_keeping_going_past_a_void_still_lets_a_later_red_win
+          -p no:cacheprovider -q
 
   test:
     name: Tests (shard ${{ matrix.shard }}/10)

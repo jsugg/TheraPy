@@ -308,6 +308,7 @@ test-smoke: ## Browser-free capture, backup, password, PIN, route and client con
 		tests/suites/unit/test_account_unlock.py::test_the_right_pin_unlocks_and_marks_the_unlock_time \
 		tests/suites/integration/test_route_policy.py::test_manifest_matches_every_fastapi_operation \
 		tests/suites/integration/test_static.py::test_every_locale_defines_every_string \
+		tests/suites/meta/test_llm_defaults.py::test_ollama_install_instructions_match_the_default \
 		tests/suites/meta/test_client_failure_registry.py
 
 .PHONY: test-voice-regressions
