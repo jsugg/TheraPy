@@ -13,6 +13,11 @@ class Element extends EventTarget {
   value = "";
   open = false;
   showModal() { this.open = true; }
+  attributes = new Map();
+  setAttribute(name, value) { this.attributes.set(name, String(value)); }
+  querySelector(selector) {
+    return this.children.find(child => "." + child.className === selector) ?? null;
+  }
   append(...children) { this.children.push(...children); }
   replaceChildren(...children) { this.children = children; }
   get childElementCount() { return this.children.length; }

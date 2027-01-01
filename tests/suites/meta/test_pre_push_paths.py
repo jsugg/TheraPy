@@ -217,6 +217,8 @@ def test_voice_paths_include_admission_storage_and_gate_inputs() -> None:
         "src/therapy_care/reload/boot_agent.py", "src/therapy_care/reload/ingress.py",
         "tests/care/reload/test_care_graceful_reload.py",
         "tests/utils/voice_parity_plugin.py",
+        "tests/suites/e2e/outage_server.py",
+        "tests/suites/e2e/test_an_outage_is_repaired_quietly_and_loses_nothing.py",
         *target_modules,
         "src/therapy/memory/store.py", "src/therapy/presentation.py", "src/therapy_care/intake.py",
         "src/therapy/server/static/ui/voice-storage.js", "src/therapy/server/static/ui/answer-ownership.js",

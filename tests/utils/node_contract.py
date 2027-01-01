@@ -7,11 +7,12 @@ from playwright._impl._driver import compute_driver_executable
 
 def check_node_tests(
     runner: Path, minimum: int, *, required: tuple[str, ...] = (), timeout: int = 30,
-    cwd: Path | None = None,
+    cwd: Path | None = None, nice: int | None = None,
 ) -> None:
     node, _ = compute_driver_executable()
+    prefix: list[str] = [] if nice is None else ["nice", "-n", str(nice)]
     result = subprocess.run(
-        [node, "--test", "--test-reporter=tap", str(runner)],
+        [*prefix, node, "--test", "--test-reporter=tap", str(runner)],
         capture_output=True,
         text=True,
         timeout=timeout,

@@ -519,8 +519,9 @@ def _assert_dc_pcm_fallback(
     assert turn_id in dc_turns, (turn_id, list(dc_turns))
     events = cast("list[dict[str, Any]]", dc_turns[turn_id]["events"])
     chunks = cast("list[dict[str, Any]]", dc_turns[turn_id]["chunks"])
-    assert events, (turn_id, events)
-    assert events[0]["phase"] == "begin", (turn_id, events[0])
+    phases = [event["phase"] for event in events]
+    assert phases == ["begin"] + ["chunk"] * len(chunks) + ["end"], (turn_id, phases)
+    assert events[0]["seq"] == 0, (turn_id, events[0])
     assert events[0]["capture_mode"] == expected_capture_mode, (turn_id, events[0])
     assert chunks, (turn_id, "expected non-empty DataChannel PCM chunks")
     expected_seqs = list(range(1, len(chunks) + 1))
@@ -531,9 +532,7 @@ def _assert_dc_pcm_fallback(
         turn_id,
         expected_sha256,
     )
-    ends = [e for e in events if e["phase"] == "end"]
-    assert ends, (turn_id, events)
-    end = ends[-1]
+    end = events[-1]
     assert end["posted"] is False, (turn_id, end)
     assert end["seq"] == len(chunks) + 1, (turn_id, end, len(chunks))
     matching_acks = [
@@ -553,7 +552,7 @@ def _assert_ws_stream_turn(
     expected_sha256: str,
     expected_capture_mode: str,
     ws_sent_text: list[stream_wire.Message],
-    ws_sent_binary: list[stream_wire.BinaryFrame],
+    ws_sent_binary: set[stream_wire.TurnKey],
     ws_recv_text: list[stream_wire.Message],
     dc_turns: dict[str, dict[str, Any]],
 ) -> None:
@@ -584,8 +583,7 @@ def _assert_ws_stream_turn(
     assert isinstance(first_sample, int)
     assert isinstance(end_sample, int)
     assert end_sample > first_sample
-    slot_frames = [frame for frame in ws_sent_binary if frame.slot == slot]
-    assert slot_frames, (turn_id, slot, ws_sent_binary)
+    assert (session_id, turn_id) in ws_sent_binary, (turn_id, slot, ws_sent_binary)
     ws_acks = [
         msg
         for msg in ws_recv_text
@@ -666,7 +664,8 @@ def test_authenticated_real_transport_voice_parity(
         http_posts: list[dict[str, object]] = []
         ws_stream_urls: list[str] = []
         ws_sent_text: list[stream_wire.Message] = []
-        ws_sent_binary: list[stream_wire.BinaryFrame] = []
+        ws_sent_binary: set[stream_wire.TurnKey] = set()
+        ws_slots: dict[tuple[WebSocket, int], stream_wire.TurnKey] = {}
         ws_recv_text: list[stream_wire.Message] = []
         ws_errors: list[str] = []
         hold_next_post = [False]
@@ -701,11 +700,19 @@ def test_authenticated_real_transport_voice_parity(
             def on_frame_sent(payload: str | bytes) -> None:
                 try:
                     if isinstance(payload, bytes):
-                        ws_sent_binary.append(stream_wire.decode_binary(payload))
+                        frame = stream_wire.decode_binary(payload)
+                        if (owner := ws_slots.get((ws, frame.slot))) is not None:
+                            ws_sent_binary.add(owner)
                     else:
                         decoded = stream_wire.decode_text(payload)
                         if decoded is not None:
                             ws_sent_text.append(decoded)
+                            if decoded["type"] in ("turn_begin", "turn_resume"):
+                                key = (cast(str, decoded["session_id"]), cast(str, decoded["turn_id"]))
+                                for binding, owner in list(ws_slots.items()):
+                                    if owner == key:
+                                        del ws_slots[binding]
+                                ws_slots[ws, cast(int, decoded["slot"])] = key
                 except Exception as exc:
                     ws_errors.append(f"sent:{exc!r}")
 
@@ -717,6 +724,10 @@ def test_authenticated_real_transport_voice_parity(
                     decoded = stream_wire.decode_text(payload)
                     if decoded is not None:
                         ws_recv_text.append(decoded)
+                        if decoded["type"] == "audio_turn_ack":
+                            for binding, owner in list(ws_slots.items()):
+                                if binding[0] is ws and owner[1] == decoded["turn_id"]:
+                                    del ws_slots[binding]
                 except Exception as exc:
                     ws_errors.append(f"recv:{exc!r}")
 
@@ -902,8 +913,10 @@ def test_authenticated_real_transport_voice_parity(
         turn_1_posts = [p for p in http_posts if p["turn_id"] == turn_1]
         assert any(
             p["status"] == 404
+            and p["session_id"] == only_session_id
             and p["existing"] == "1"
             and p["capture_mode"] == "manual"
+            and p["body_sha256"] == intake_sha_by_turn[turn_1]
             for p in turn_1_posts
         ), (engine, stream, turn_1, http_posts)
         assert not any(p["status"] == 202 for p in turn_1_posts), (

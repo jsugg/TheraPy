@@ -1944,8 +1944,23 @@ def test_pre_push_requires_each_named_voice_regression() -> None:
             run.return_value.stdout = "".join(passed).replace(line, line.rstrip() + " # SKIP\n")
             with pytest.raises(AssertionError):
                 runpy.run_path(str(runner), run_name="__main__")
-        run.return_value.stdout = "".join(passed[:4])
-        runpy.run_path(str(runner))["test_ordered_dispatch_preserves_capture_mode_on_voice_upload"]()
+        full = runpy.run_path(str(runner))["test_ordered_dispatch_preserves_capture_mode_on_voice_upload"]
+        run.return_value.stderr = ""
+        lines = passed[:4] + [f"ok {i} - other {i}\n" for i in range(5, 33)]
+        report = "".join(lines) + "# pass 32\n# skipped 0\n# todo 0\n"
+        for invalid in (
+            "".join(passed[:4]) + "# pass 4\n# skipped 0\n# todo 0\n",
+            *(report.replace(case, "replacement") for case in cases[:4]),
+            report.replace(lines[-1], "").replace("# pass 32", "# pass 31"),
+            report.replace("# skipped 0", "# skipped 1"),
+            report.replace("# todo 0", "# todo 1"),
+            report.replace("other 32", "ordered-dispatch.test.mjs"),
+        ):
+            run.return_value.stdout = invalid
+            with pytest.raises(AssertionError):
+                full()
+        run.return_value.stdout = report
+        full()
         assert not any(arg.startswith("--test-name-pattern") for arg in run.call_args.args[0])
 
 
@@ -1994,10 +2009,29 @@ def test_native_cutoff_smoke_requires_each_named_case_and_keeps_the_full_sweep()
             run.return_value.stdout = "".join(passed).replace(line, line.rstrip() + " # SKIP\n")
             with pytest.raises(AssertionError):
                 marker.test_native_cutoff_smoke()
+        run.return_value.stderr = ""
         run.return_value.stdout = "ok 1 - capture_native_source_marker.mjs\n# pass 1\n"
         with pytest.raises(AssertionError):
             marker.test_native_cutoff_smoke()
+        with pytest.raises(AssertionError):
+            marker.test_native_source_marker()
+
+        boundary = "hands-free page-clock close preserves recovered PCM at the successor boundary without duplication"
+        lines = [f"ok {i} - other {i}\n" for i in range(1, 421)]
+        report = "".join(lines) + f"ok 421 - {boundary}\n# pass 421\n# skipped 0\n# todo 0\n"
+        for invalid in (
+            report.replace(lines[0], "").replace("# pass 421", "# pass 420"),
+            report.replace(boundary, "replacement"),
+            report.replace("# skipped 0", "# skipped 1"),
+            report.replace("# todo 0", "# todo 1"),
+            report.replace("other 1\n", "capture_native_source_marker.mjs\n"),
+        ):
+            run.return_value.stdout = invalid
+            with pytest.raises(AssertionError):
+                marker.test_native_source_marker()
+        run.return_value.stdout = report
         marker.test_native_source_marker()
+        assert run.call_args.args[0][:6] == command[:6]
         assert not any(arg.startswith("--test-name-pattern") for arg in run.call_args.args[0])
 
 
