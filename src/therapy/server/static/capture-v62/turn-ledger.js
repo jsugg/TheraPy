@@ -1170,8 +1170,9 @@ export class TurnLedger {
         break;
       case "deadline":
         if (row) {
-          const prior = [...this.#rows.values()].find(other => other.source === row.source && other !== row
-            && other.pressUs < row.pressUs);
+          const rowsForSource = [...this.#rows.values()].filter(other => other.source === row.source);
+          const pos = rowsForSource.indexOf(row);
+          const prior = pos > 0 ? rowsForSource[pos - 1] : null;
           if (prior && !released(row)) {
             this.#release(row, event);
             row.draftAtCut = {reason: "deadline"};
@@ -1179,8 +1180,8 @@ export class TurnLedger {
             break;
           }
           // At the deadline a held successor no longer contests the released turn's cut.
-          if (released(row) && !row.resolveAlone && !row.proposal && [...this.#rows.values()].some(other =>
-            other !== row && other.source === row.source && other.pressUs > row.pressUs && !released(other))) {
+          if (released(row) && !row.resolveAlone && !row.proposal
+            && rowsForSource.slice(pos + 1).some(other => !released(other))) {
             row.resolveAlone = true;
             this.#advance(effects);
             if (!this.#rows.has(row.id) || row.proposal?.revision === this.#revision) break;
@@ -1340,9 +1341,14 @@ export class TurnLedger {
   // Whether the source was read through all the released turn needs; a later revision does not undo it.
   #readThrough(row, tail = true) {
     const {source} = row;
-    if (source.render) return !!row.proposal || (row.pressSample === null ? renderedThrough(source, row.endFrames, row.releaseUs, nativeReadEnd(source, row.rawReleaseOrdinal))
-      : row.releaseSample <= source.count && (!source.raw || rawClockBounds(source.raw))
-        && rawCounterCovers(source, row.releaseSample));
+    if (source.render) {
+      if (row.proposal) return true;
+      if (row.pressSample !== null && row.releaseSample !== null) {
+        return row.releaseSample <= source.count && (!source.raw || rawClockBounds(source.raw))
+          && rawCounterCovers(source, row.releaseSample);
+      }
+      return renderedThrough(source, row.endFrames, row.releaseUs, nativeReadEnd(source, row.rawReleaseOrdinal));
+    }
     const range = this.#range(row);
     return !!range && source.readEndUs >= this.#readsUs(row, range, tail);
   }
@@ -1555,8 +1561,8 @@ export class TurnLedger {
       // this source can still move that start (its cut sets the frontier), so the scan waits for
       // its outcome.
       if (!row.soundScan) {
-        if ([...this.#rows.values()].some(other => other !== row && other.source === source
-          && other.pressUs < row.pressUs)) continue;
+        const rowsForSource = [...this.#rows.values()].filter(other => other.source === source);
+        if (rowsForSource.indexOf(row) > 0) continue;
         const start = source.render
           ? row.pressSample ?? (nativeStartupOpening(row) ? source.frames[0]?.first ?? first : renderPressCut(source, row.pressFrames))
           : this.#clock ? boundary(source, row.pressUs, row.nativePressUs, this.#clock.upper) : null;
@@ -1700,6 +1706,11 @@ export class TurnLedger {
     if (row.pressSample !== null) {
       if (Number.isSafeInteger(event.releaseSample) && event.releaseSample > row.pressSample) {
         row.releaseSample = event.releaseSample;
+        return;
+      }
+      if (Number.isFinite(event.atUs)) {
+        row.releaseUs = event.atUs;
+        if (row.source?.raw) row.rawReleaseOrdinal ??= nativeReadOrdinal(row.source, event.atUs);
       }
       return;
     }
@@ -1795,6 +1806,16 @@ export class TurnLedger {
         frameCut(source,row.assignedFrame ?? 0), source.frames[0]?.first ?? 0,
         source.firstPresentSample ?? 0,
         row.pressSample - Math.round(AUTO_LOOKBACK_US * source.rate / SECOND_US), this.#lookbackFloor(row, row.pressSample));
+      if (row.releaseSample === null && row.releaseUs !== null) {
+        const target = frameTarget(source, row.endFrames, row.releaseUs, nativeReadEnd(source, row.rawReleaseOrdinal));
+        const covered = target?.delivered === true;
+        const endProved = covered && (source.cutoffFrames === undefined
+          || validMapping(source, source.cutoffFrames) && target.frame <= source.cutoffFrames.frameLow);
+        const end = covered ? target.end : source.stopped || source.ended ? source.count : null;
+        return {first, coreFirst: first, end, width: source.tailUs, endProved,
+          counterPending: target?.counterPending === true,
+          clockPending: Boolean(source.raw && !rawClockBounds(source.raw))};
+      }
       const end = row.releaseSample !== null && row.releaseSample <= source.count ? row.releaseSample : null;
       if (source.raw && end !== null) {
         const counterPending = !rawCounterCovers(source, end);
@@ -1881,10 +1902,11 @@ export class TurnLedger {
     if (!assigned) return;
     const {first, end} = assigned, {width} = range;
     const manual = a.pressSample === null;
-    if (manual && !stopped && this.#barrierUs <= a.releaseUs + width) return;
+    const timedRelease = manual || a.releaseSample === null;
+    if (timedRelease && !stopped && this.#barrierUs <= a.releaseUs + width) return;
     const coldPrefix = recoveredColdPrefix(a, first, end, a.releaseUs);
     const problem = this.#renderProofFailure(a, {first, end, endMapping: a.endFrames,
-      endFrame: manual ? frameTarget(source, a.endFrames, a.releaseUs, nativeReadEnd(source, a.rawReleaseOrdinal))?.frame ?? Infinity : null},
+      endFrame: timedRelease ? frameTarget(source, a.endFrames, a.releaseUs, nativeReadEnd(source, a.rawReleaseOrdinal))?.frame ?? Infinity : null},
       stamp.state, false, coldPrefix);
     if (problem) {
       this.#draft(a, a.releaseUs ?? a.interruptedUs, effects, problem === "unproved_capture" ? {}
@@ -1923,7 +1945,7 @@ export class TurnLedger {
       frameClock:this.#stampRange(a, true).frameClock,
       ...renderEnableReport(range.enableOpening, source.rate),
       sourceFirstTimestampUs: source.firstTimestampUs, sourceFirstDurationUs: source.firstDurationUs,
-      tail: stopped && !manual ? "endpoint" : stopped ? "stopped" : manual ? "rendered" : "endpoint"};
+      tail: stopped && !timedRelease ? "endpoint" : stopped ? "stopped" : timedRelease ? "rendered" : "endpoint"};
     effects.push({type: "publication", ...this.#identity(a), ...a.proposal, pcm});
   }
 
@@ -1950,6 +1972,12 @@ export class TurnLedger {
       if (enableOpening && !enableOpening.proved) return "unproved_capture";
       if (endMapping && !validMapping(source, endMapping)
         || frameLossIn(source, row.pressFrames.frameLow, endFrame, enableOpening)) {
+        return "producer_drop";
+      }
+    } else if (row.releaseSample === null && row.releaseUs !== null) {
+      if (mappingTooWide(source, endMapping)) return "frame_mapping_wide";
+      if (endMapping && !validMapping(source, endMapping)
+        || frameLossIn(source, frameAt(source, first), endFrame)) {
         return "producer_drop";
       }
     }
@@ -2562,9 +2590,8 @@ export class TurnLedger {
       effects.push({type:"not-recorded",...this.#identity(row),reason:"unproved_capture"});
       return;
     }
-    const preceding = [...this.#rows.values()].find(other => other !== row && other.source === row.source
-      && other.pressUs < row.pressUs);
-    if (row.source?.render && preceding) {
+    const rowsForSource = [...this.#rows.values()].filter(other => other.source === row.source);
+    if (row.source?.render && rowsForSource.indexOf(row) > 0) {
       row.terminalRequest = {atUs, options:{continuity, proved, reason, composer}};
       return;
     }
@@ -2636,7 +2663,7 @@ export class TurnLedger {
         unsure ||= tailLoss;
         const producerLoss = recovered.length > 0 || tailLoss
           || rawLossIn(row, first, end) || renderLossIn(row, first, end)
-          || manual && frameLossIn(source, low, high);
+          || (manual || row.releaseSample === null && row.releaseUs !== null) && frameLossIn(source, low, high);
         reason = nativeDraftReason(row, reason, producerLoss);
         if (producerLoss) continuity = {continuity:"unconfirmed", gaps:0, discardedFrames:null};
       }

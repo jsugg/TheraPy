@@ -123,9 +123,10 @@ def test_what_is_said_in_the_view_is_sent_whole(app: AppHarness, producer: str, 
 
 @pytest.mark.parametrize("how", ["button", "Escape"])
 @pytest.mark.parametrize("producer", CAPTURE_KIND_PARAMS)
-def test_closing_the_view_cancels_the_active_hands_free_turn_and_clears_capture_and_cue(
+def test_closing_the_view_sends_already_spoken_hands_free_speech_and_clears_capture_and_cue(
     app: AppHarness, producer: str, how: str,
 ) -> None:
+    """Closing hands-free never drops speech the user already said, and stops listening afterward."""
     deliveries = _microphone(app, producer)
     speak_in_band(app)
     _open(app)
@@ -158,14 +159,97 @@ def test_closing_the_view_cancels_the_active_hands_free_turn_and_clears_capture_
         "micArmed": False,
         "micHandsFree": False,
         "cueHidden": True,
-        "turnState": "idle",
+        "turnState": "sending",
         "nativeGesture": None,
     }, after
+    _wait_until_sent(app, deliveries, 1)
+    sent = _sent(app, deliveries)
+    assert len(sent) == 1, sent
+    first_sample, last_sample, contiguous = sent[0]
+    assert contiguous is True, sent
+    assert first_sample == 1, sent
+    assert last_sample >= 4_800, sent
     app.page.wait_for_function("() => micTrack?.enabled === false")
-    assert _sent(app, deliveries) == []
+    # Speech after closing hands-free must not open another turn.
     play(app, 8_000, SPOKEN)
     app.page.wait_for_timeout(2_500)
-    assert _sent(app, deliveries) == [], "it still listened after the view was closed"
+    assert len(_sent(app, deliveries)) == 1, "it still listened after the view was closed"
+
+
+@pytest.mark.parametrize("producer", CAPTURE_KIND_PARAMS)
+def test_closing_the_view_while_idle_sends_nothing(app: AppHarness, producer: str) -> None:
+    """Closing hands-free before anyone speaks exits quietly with zero phantom turns."""
+    deliveries = _microphone(app, producer)
+    speak_in_band(app)
+    _open(app)
+    _connect(app)
+    _capture_runs(app, producer)
+
+    _close(app, "button")
+    _hands_free(app, False)
+    app.page.wait_for_function("() => micTrack?.enabled === false")
+    app.page.wait_for_timeout(500)
+    assert _sent(app, deliveries) == []
+
+
+@pytest.mark.parametrize("producer", CAPTURE_KIND_PARAMS)
+def test_closing_hands_free_mid_speech_then_holding_to_talk_keeps_both_messages_in_order(
+    app: AppHarness, producer: str,
+) -> None:
+    """Reproduces production bug: speak in hands-free, close before silence endpoint, then hold-to-talk."""
+    deliveries = _microphone(app, producer)
+    speak_in_band(app)
+    _open(app)
+    _connect(app)
+    _capture_runs(app, producer)
+
+    # First message: speak in hands-free and close immediately while still active (before 1.2s endpoint).
+    play(app, 12_000, 0)
+    _wait_for_speech(app)
+    app.page.wait_for_timeout(450)
+    _close(app, "button")
+    _hands_free(app, False)
+
+    # Immediately hold-to-talk a second message right after closing hands-free.
+    mic = app.page.locator("#mic")
+    box = mic.bounding_box()
+    assert box is not None
+    app.page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    app.page.mouse.down()
+    try:
+        expect(mic).to_have_attribute("aria-pressed", "true", timeout=5_000)
+        app.page.wait_for_function(
+            "() => [...nativeRows.values()].some(row => row.mode === 'hold' && row.promoted && !row.ended)",
+            timeout=5_000,
+        )
+        play(app, 10_000, 20_000)
+        app.page.wait_for_timeout(750)
+    finally:
+        app.page.mouse.up()
+
+    _wait_until_sent(app, deliveries, 1)
+    for turn in list(wire_turns(app)):
+        app.receive({"type": "audio_turn_ack", "turn_id": turn, "status": "accepted",
+                     "acceptance": "durable_audio", "session_id": "test-session"})
+    _wait_until_sent(app, deliveries, 2)
+    sent = _sent(app, deliveries)
+    assert len(sent) == 2, f"expected both hands-free and manual hold to send, got {sent!r}"
+    hf_first, hf_last, hf_ok = sent[0]
+    hold_first, hold_last, hold_ok = sent[1]
+    assert hf_ok is True, sent
+    assert hf_first == 1, sent
+    assert hf_last >= 4_800, sent
+    assert hold_ok is True, sent
+    assert hold_first >= 20_001, sent
+    assert hold_last >= 26_000, sent
+    sent_wire = app.page.evaluate(
+        "() => (window.__rtc?.channel()?.sent || []).map(JSON.parse)"
+    )
+    speaking_ends = [
+        m for m in sent_wire
+        if m.get("type") == "user_speaking" and m.get("active") is False
+    ]
+    assert all(m.get("reason") == "endpoint" for m in speaking_ends), speaking_ends
 
 
 def test_clicking_the_portrait_does_not_open_focus_or_hands_free(app: AppHarness) -> None:

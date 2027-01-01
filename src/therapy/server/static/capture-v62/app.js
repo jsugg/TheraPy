@@ -12488,6 +12488,8 @@ function localCaptureDemanded() {
   return (
     captureGraphOwnsHandsFree()
     || nativeGesture !== null
+    || hasNativeReleasedTurn()
+    || stoppingTurns.some((record) => record.kind === "turn" && !record.done)
     || captureGraph?.ledger?.waitingForMicrophone === true
     || captureArmRequested
     || bufferedTurnMode !== null
@@ -12502,6 +12504,8 @@ function liveInputSuppressed() {
     || pushToTalk
     || captureGraphOwnsHandsFree()
     || nativeGesture !== null
+    || hasNativeReleasedTurn()
+    || stoppingTurns.some((record) => record.kind === "turn" && !record.done)
     || captureGraph?.ledger?.waitingForMicrophone === true
     || handsFreeRefusalHeld()
     || pushCaptureOwned
@@ -12601,7 +12605,8 @@ if (window.Companion) {
     pushToTalk = nextPushToTalk;
     window.VoiceDock?.setHandsFree?.(!pushToTalk);
     if (pushToTalk && policyChanged && userSpeaking?.captureMode !== "manual") {
-      userSpeakingEnded(userSpeaking?.turnId, "cancelled");
+      const releasedTurn = Boolean(userSpeaking?.turnId && nativeRows.get(userSpeaking.turnId)?.released);
+      userSpeakingEnded(userSpeaking?.turnId, releasedTurn ? "endpoint" : "cancelled");
       restoreReplyAfterHandsFree();
     }
     if (policyChanged && pushToTalk && nativeRows.get(externalNativeId)?.promoted === false) {
