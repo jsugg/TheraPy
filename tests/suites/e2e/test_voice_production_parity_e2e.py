@@ -116,6 +116,40 @@ _WIRE_OBSERVER_JS: Final = """
 """
 
 
+_DROP_SOCKET_JS: Final = """
+(() => {
+  const fault = "FAULT";
+  window.__dropped = false;
+  const Native = window.WebSocket;
+  window.WebSocket = class extends Native {
+    constructor(...args) {
+      super(...args);
+      if (!this.url.includes('/api/voice/stream')) return;
+      this.addEventListener("message", event => {
+        const message = JSON.parse(event.data);
+        if (fault === "pcm" && window.__dropped) {
+          event.stopImmediatePropagation();
+        } else if (fault === "ack" && !window.__dropped &&
+                   message.type === "audio_turn_ack" && message.acceptance === "durable_audio") {
+          event.stopImmediatePropagation();
+          window.__dropped = true;
+          this.close(4000);
+        }
+      });
+    }
+    send(data) {
+      super.send(data);
+      if (fault === "pcm" && this.url.includes('/api/voice/stream') &&
+          typeof data !== "string" && !window.__dropped) {
+        window.__dropped = true;
+        this.close(4000);
+      }
+    }
+  };
+})();
+"""
+
+
 class _LocalTlsProxy:
     """Terminate local HTTPS/WSS in front of `OutageServer`, matching production's proxy boundary.
 
@@ -612,16 +646,20 @@ def _launch_parity_browser(kind: BrowserType) -> Browser:
 
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
-@pytest.mark.parametrize(("stream", "first_mode"), [
-    pytest.param("0", "manual", id="0"),
-    pytest.param("1", "manual", id="1"),
-    pytest.param("1", "hands_free", id="1-hands-free"),
+@pytest.mark.parametrize(("stream", "first_mode", "fault"), [
+    pytest.param("0", "manual", "", id="0"),
+    pytest.param("1", "manual", "", id="1"),
+    pytest.param("1", "hands_free", "", id="1-hands-free"),
+    pytest.param("1", "manual", "pcm", id="1-drop-manual"),
+    pytest.param("1", "hands_free", "pcm", id="1-drop-hands-free"),
+    pytest.param("1", "manual", "ack", id="1-lost-ack"),
 ])
 def test_authenticated_real_transport_voice_parity(
     playwright: Playwright,
     engine: str,
     stream: str,
     first_mode: str,
+    fault: str,
 ) -> None:
     """Verify authenticated HTTPS/WSS/WebRTC + HTTP/WS/DC delivery including hands-free -> manual handoff."""
     with ExitStack() as cleanup:
@@ -664,6 +702,8 @@ def test_authenticated_real_transport_voice_parity(
             service_workers="block",
         )
         page = context.new_page()
+        if fault:
+            page.add_init_script(_DROP_SOCKET_JS.replace("FAULT", fault))
 
         http_posts: list[dict[str, object]] = []
         ws_stream_urls: list[str] = []
@@ -772,9 +812,14 @@ def test_authenticated_real_transport_voice_parity(
         session.wait_answered("before")
 
         # Turn 2 (stored session, hands-free via real Silero VAD) -> Turn 3 (manual hold).
-        if first_mode != "hands_free":
+        if fault:
+            assert page.evaluate("() => window.__dropped")
+            if first_mode == "hands_free":
+                session.exit_hands_free()
+            session.tick(1000)
+        elif first_mode != "hands_free":
             session.enter_hands_free()
-        if stream == "0":
+        if not fault and stream == "0":
             # Hold Turn 2's hands-free POST in flight while switching to manual hold for Turn 3,
             # proving Turn 3 queues behind Turn 2 and preserves its own distinct PCM on 503 -> DC fallback.
             hold_next_post[0] = True
@@ -825,7 +870,7 @@ def test_authenticated_real_transport_voice_parity(
             held_routes.pop(0).continue_()
             session.wait_answered("during")
             session.wait_answered("after")
-        else:
+        elif not fault:
             # Under V2=1, Turn 2 (hands_free) and Turn 3 (manual) both stream over /api/voice/stream.
             session.play_phrase("during")
             session.wait_answered("during")
@@ -833,7 +878,7 @@ def test_authenticated_real_transport_voice_parity(
             session.say("after")
             session.wait_answered("after")
 
-        expected_phrases = ["before", "during", "after"]
+        expected_phrases = ["before"] if fault else ["before", "during", "after"]
         _assert_quiet_and_ordered_transcript(session, expected_phrases)
 
         account_root = _invited_account_root(server)
@@ -847,6 +892,8 @@ def test_authenticated_real_transport_voice_parity(
                 "FROM voice_intake ORDER BY session_ordinal"
             ).fetchall()
             assert len(intakes) == len(expected_phrases), (engine, stream, intakes)
+            if fault:
+                assert conn.execute("SELECT COUNT(*) FROM turns WHERE role = 'assistant'").fetchone() == (1,)
 
             turn_ids: list[str] = []
             session_ids: set[str] = set()
@@ -911,15 +958,37 @@ def test_authenticated_real_transport_voice_parity(
                     assistant_row,
                 )
 
-        assert len(set(turn_ids)) == 3, turn_ids
-        assert len(set(intake_sha_by_turn.values())) == 3, intake_sha_by_turn
+        assert len(set(turn_ids)) == len(expected_phrases), turn_ids
+        assert len(set(intake_sha_by_turn.values())) == len(expected_phrases), intake_sha_by_turn
         assert len(session_ids) == 1, session_ids
         only_session_id = next(iter(session_ids))
         dc_turns = session.dc_turns()
         dc_acks = session.dc_acks()
 
-        turn_1, turn_2, turn_3 = turn_ids
+        turn_1 = turn_ids[0]
         turn_1_posts = [p for p in http_posts if p["turn_id"] == turn_1]
+        if fault:
+            assert not ws_errors
+            assert ws_sent_binary[only_session_id, turn_1]
+            if fault == "pcm":
+                assert [p["status"] for p in turn_1_posts] == [404], http_posts
+                assert turn_1_posts[0]["existing"] == "1"
+                assert turn_1_posts[0]["capture_mode"] == first_mode
+                assert turn_1_posts[0]["body_sha256"] == intake_sha_by_turn[turn_1]
+                _assert_dc_pcm_fallback(
+                    turn_1, only_session_id, intake_sha_by_turn[turn_1], first_mode, dc_turns, dc_acks,
+                )
+            else:
+                assert not http_posts
+                assert any(m["type"] == "turn_resume" and m["turn_id"] == turn_1 for m in ws_sent_text)
+                _assert_ws_stream_turn(
+                    turn_1, only_session_id, intake_sha_by_turn[turn_1], first_mode,
+                    ws_sent_text, ws_sent_binary, ws_recv_text, dc_turns,
+                )
+                assert [e["posted"] for e in dc_turns[turn_1]["events"] if e["phase"] == "end"] == [True]
+            return
+
+        _, turn_2, turn_3 = turn_ids
         turn_2_posts = [p for p in http_posts if p["turn_id"] == turn_2]
         turn_3_posts = [p for p in http_posts if p["turn_id"] == turn_3]
         if stream == "0":

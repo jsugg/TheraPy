@@ -253,7 +253,6 @@ class _OfferInFlight:
 class _BoundSession:
     """G3: a session as the worker that holds it said, for the next offer naming it."""
 
-    account: AccountId
     persona: str | None
     persisted: bool
     #: When its last slot ended: a resume may still come within the grace.
@@ -408,7 +407,7 @@ class WorkerDispatcher:
         self._cancel_clocks: dict[SlotId, asyncio.TimerHandle] = {}
         self._departing: set[SlotId] = set()
         self._built_at: dict[SlotId, float] = {}
-        self._bound: OrderedDict[SessionId, _BoundSession] = OrderedDict()
+        self._bound: OrderedDict[tuple[AccountId, SessionId], _BoundSession] = OrderedDict()
         self._background: set[asyncio.Task[None]] = set()
         #: An incarnation gone before its stream opened must not attach after.
         self._gone: dict[WorkerIndex, Incarnation] = {}
@@ -1098,25 +1097,22 @@ class WorkerDispatcher:
         self, session_id: str, *, account_id: str = DEFAULT_ACCOUNT_ID
     ) -> EphemeralSession | None:
         """The session-bound table's answer, in place of `live.snapshot` (G3)."""
-        bound = self._bound.get(SessionId(session_id))
-        if (
-            bound is None
-            or bound.account != account_id
-            or bound.persisted
-            or self._past_grace(bound)
-        ):
+        bound = self._bound.get((AccountId(account_id), SessionId(session_id)))
+        if bound is None or bound.persisted or self._past_grace(bound):
             return None
         return EphemeralSession(bound.persona)
 
     def first_turn_binding(self, session_id: str, *, account_id: str) -> tuple[str | None, int] | None:
         """Only a committed owner can supply the persona and lease for the first recording."""
-        session = self.ephemeral_session(session_id, account_id=account_id)
-        if session is None:
-            return None
-        slot = self._state.live_slot(AccountId(account_id), SessionId(session_id))
-        if slot is None or slot.committed_lease_g is None:
-            return None
-        return session.persona, slot.committed_lease_g
+        account, sid = AccountId(account_id), SessionId(session_id)
+        with self.hosting_lock():
+            slot = self._state.live_slot(account, sid)
+            if slot is None or slot.committed_lease_g is None:
+                return None
+            if any(s.pending_lease_g is not None for s in self._state.session_slots(account, sid)):
+                return None
+            session = self.ephemeral_session(session_id, account_id=account_id)
+            return (session.persona, slot.committed_lease_g) if session is not None else None
 
     def forget_sessions(self, session_ids: Iterable[str] | None = None) -> None:
         """Drop what the store no longer says: a deletion's ids, or all after a
@@ -1124,8 +1120,10 @@ class WorkerDispatcher:
         if session_ids is None:
             self._bound.clear()
             return
-        for session_id in session_ids:
-            self._bound.pop(SessionId(session_id), None)
+        forgotten = set(session_ids)
+        for key in list(self._bound):
+            if key[1] in forgotten:
+                del self._bound[key]
 
     def hosts_session(self, account_id: str, session_id: str) -> bool:
         """§6.5's "live": any slot of it, RESERVED through DEPARTING."""
@@ -1561,10 +1559,8 @@ class WorkerDispatcher:
     def _ephemeral_personas(self, account: AccountId) -> dict[str, str | None]:
         return {
             session: bound.persona
-            for session, bound in self._bound.items()
-            if bound.account == account
-            and not bound.persisted
-            and not self._past_grace(bound)
+            for (owner, session), bound in self._bound.items()
+            if owner == account and not bound.persisted and not self._past_grace(bound)
         }
 
     # Clocks.
@@ -1976,7 +1972,7 @@ class WorkerDispatcher:
         departs = slot.deferred_owner_left and slot.state is SlotState.DEPARTING
         if slot.state is SlotState.LIVE or departs:
             self._closings.committed(slot.account, slot.session)
-            bound = self._bound.get(slot.session)
+            bound = self._bound.get((slot.account, slot.session))
             if bound is not None:
                 # Taken over: the next end starts its own window.
                 bound.ended_at = None
@@ -2013,10 +2009,10 @@ class WorkerDispatcher:
             self._closings.worker_died(slot, session)
         if self._state.session_slots(slot.account, session):
             return
-        bound = self._bound.get(session)
+        bound = self._bound.get((slot.account, session))
         if bound is not None and self._past_grace(bound):
             # Its lifetime is over: a reservation that never bound does not re-arm it.
-            del self._bound[session]
+            del self._bound[slot.account, session]
         elif bound is not None and not bound.ended_by_death:
             bound.ended_at = self._clock()
             bound.ended_by_death = slot.state is SlotState.DEAD
@@ -2161,14 +2157,18 @@ class WorkerDispatcher:
         )
 
     def _session_bound(self, frame: Frame, body: Mapping[str, object]) -> None:
+        with self.hosting_lock():
+            self._bind_session(AccountId(cast(str, frame.header["account_id"])), body)
+
+    def _bind_session(self, account: AccountId, body: Mapping[str, object]) -> None:
         session = SessionId(cast(str, body["session_id"]))
         self._state.session_bound(_slot_of(body), session)
-        bound = self._bound.get(session)
+        key = (account, session)
+        bound = self._bound.get(key)
         if bound is None or self._past_grace(bound):
             # Past its grace the id is a new conversation's: nothing carries over.
-            self._bound.pop(session, None)
-            self._bound[session] = _BoundSession(
-                account=AccountId(cast(str, frame.header["account_id"])),
+            self._bound.pop(key, None)
+            self._bound[key] = _BoundSession(
                 persona=cast("str | None", body["persona"]),
                 persisted=cast(bool, body["persisted"]),
             )
@@ -2179,7 +2179,6 @@ class WorkerDispatcher:
             # The worker found no row: an adoption of the id, which replaces what
             # an earlier, since discarded row left here. A later persistence report
             # only sets the bit.
-            bound.account = AccountId(cast(str, frame.header["account_id"]))
             bound.persona = cast("str | None", body["persona"])
             bound.persisted = False
         else:

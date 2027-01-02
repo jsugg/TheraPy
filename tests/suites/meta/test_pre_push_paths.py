@@ -273,6 +273,7 @@ def test_check_only_reports_skip_required_and_refusal(
         ("", "pass", 0), ("", "fail", 1), ("--collect-only", "fail", 1), ("", "skip", 1),
         ("", "care-pass", 0), ("", "care-skip", 1), ("", "care-omit", 1),
         ("", "untracked", 2), ("", "replace-ingress", 1), ("", "replace-lock", 1), ("", "replace-replay", 1),
+        ("", "replace-first-turn", 1),
     ],
 )
 def test_push_requires_every_voice_parity_case_to_pass(
@@ -288,11 +289,14 @@ def test_push_requires_every_voice_parity_case_to_pass(
         module = repo / path
         module.parent.mkdir(parents=True, exist_ok=True)
         if path == E2E:
+            cases = ["0", "1", "1-hands-free", "1-drop-manual", "1-drop-hands-free", "1-lost-ack"]
+            if outcome == "replace-first-turn":
+                cases[-1] = "other"
             module.write_text(
                 "from pathlib import Path\nimport pytest\n"
                 "@pytest.mark.e2e\n"
                 "@pytest.mark.parametrize('engine', ['chromium', 'webkit'])\n"
-                "@pytest.mark.parametrize('stream', ['0', '1'])\n"
+                f"@pytest.mark.parametrize('stream', {cases!r})\n"
                 "def test_authenticated_real_transport_voice_parity(stream, engine):\n"
                 "    if (stream, engine) == ('0', 'webkit'):\n"
                 "        Path('e2e.ran').touch()\n"

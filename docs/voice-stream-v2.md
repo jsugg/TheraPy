@@ -200,7 +200,10 @@ positives at 0.99.
 ### turn_begin meta (`voice_stream_v2_meta`)
 
 Four optional `turn_begin` fields say what the POST route is told in its query and
-headers, and the server holds the turn to them the same way:
+headers. An `existing=1` POST requires a stored conversation and returns 404 before
+it exists. A negotiated stream can also use the account's committed first-turn owner.
+While another worker is committing a lease for that session, the stream cannot create
+the first row under the previous lease.
 
 | field | POST equivalent | server check |
 |---|---|---|
