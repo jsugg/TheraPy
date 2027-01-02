@@ -118,4 +118,34 @@ class EmotionMapping:
         labels = self._sets.get(label_set_id)
         if labels is None or set(labels) != set(reading.frame.raw_labels):
             return None
-        return labels.get(top)
+        mapped = labels.get(top)
+        if mapped is None:
+            return None
+        if (
+            reading.record.get("schema_version") == "ser.utterance/v3"
+            and (mapped.valence is None or mapped.arousal is None)
+        ):
+            raw_dims = reading.record.get("dimensions")
+            if isinstance(raw_dims, Mapping):
+                dims = cast(Mapping[object, object], raw_dims)
+                try:
+                    v3_valence = (
+                        _dimension(dims.get("valence"), -1)
+                        if mapped.valence is None
+                        else mapped.valence
+                    )
+                    v3_arousal = (
+                        _dimension(dims.get("arousal"), -1)
+                        if mapped.arousal is None
+                        else mapped.arousal
+                    )
+                except ValueError:
+                    return None
+                if v3_valence != mapped.valence or v3_arousal != mapped.arousal:
+                    return ProductEmotion(
+                        hint=mapped.hint,
+                        emotion=mapped.emotion,
+                        valence=v3_valence,
+                        arousal=v3_arousal,
+                    )
+        return mapped

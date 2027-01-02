@@ -517,3 +517,88 @@ def test_archive_read_failures_reach_job_owner(error: OSError) -> None:
         )
     assert len(history) == 1
     assert history[0].status == "ok"
+
+
+def test_v3_native_dimensions_propagate_to_product_emotion_and_timeline_means() -> None:
+    def v3_ok(
+        turn_id: str,
+        *,
+        top: str,
+        valence: float,
+        arousal: float,
+        dominance: float = 0.0,
+    ) -> emotion_adapter.TurnEmotion:
+        labels = {
+            "angry": 0.04,
+            "calm": 0.04,
+            "disgust": 0.04,
+            "fearful": 0.04,
+            "happy": 0.04,
+            "neutral": 0.04,
+            "sad": 0.04,
+            "surprised": 0.04,
+        }
+        labels[top] = 0.72
+        dims = {"valence": valence, "arousal": arousal, "dominance": dominance}
+        raw: dict[str, object] = {
+            "schema_version": "ser.utterance/v3",
+            "ser_version": "1.8.1",
+            "model_id": "v181-parakeet-nocons-env-nat-dynint8",
+            "model_sha256": "320a9b6ce2f7571f944579fc3135f8cbd965f500a04f136e56ccbd73b1148627",
+            "label_set_id": emotion_mapping.LABEL_SET_8,
+            "status": "ok",
+            "labels": labels,
+            "top_label": top,
+            "confidence": 0.72,
+            "confidence_floor": 0.30,
+            "dimensions": dims,
+            "uncertainty": {
+                "entropy": 1.1,
+                "normalized_entropy": 0.5,
+                "top2_margin": 0.68,
+            },
+            "frames": [{"start_s": 0.0, "end_s": 2.0, "labels": labels, "dimensions": dims}],
+        }
+        return emotion_adapter.from_record(turn_id, 0.0, 2.0, raw)
+
+    r1 = v3_ok("v1", top="sad", valence=-0.40, arousal=-0.60)
+    r2 = v3_ok("v2", top="happy", valence=0.20, arousal=0.10)
+    default_mapping = emotion_mapping.EmotionMapping.load()
+    p1 = default_mapping.project(r1)
+    assert p1 is not None
+    assert p1.emotion == "sad"
+    assert p1.valence is not None
+    assert p1.arousal is not None
+    assert math.isclose(p1.valence, -0.40)
+    assert math.isclose(p1.arousal, -0.60)
+
+    timeline = emotion_timeline.SessionEmotionService(default_mapping).timeline(turns(), [r1, r2])
+    assert timeline.analysed_turns == 2
+    assert timeline.mean_valence is not None
+    assert timeline.mean_arousal is not None
+    assert math.isclose(timeline.mean_valence, -0.10)
+    assert math.isclose(timeline.mean_arousal, -0.25)
+
+    # Configured non-null mapping dimensions still take precedence over v3 dimensions.
+    explicit = emotion_mapping.EmotionMapping.from_config(
+        {
+            "schema_version": 1,
+            "label_sets": {
+                emotion_mapping.LABEL_SET_8: {
+                    label: {
+                        "hint": label,
+                        "emotion": label,
+                        "valence": 0.5 if label == "sad" else None,
+                        "arousal": 0.25 if label == "sad" else None,
+                    }
+                    for label in ("angry", "calm", "disgust", "fearful", "happy", "neutral", "sad", "surprised")
+                }
+            },
+        }
+    )
+    explicit_proj = explicit.project(r1)
+    assert explicit_proj is not None
+    assert explicit_proj.valence is not None
+    assert explicit_proj.arousal is not None
+    assert math.isclose(explicit_proj.valence, 0.5)
+    assert math.isclose(explicit_proj.arousal, 0.25)
