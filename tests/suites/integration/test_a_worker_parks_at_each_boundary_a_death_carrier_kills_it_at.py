@@ -223,3 +223,41 @@ def test_a_seam_is_let_go_in_every_living_worker_as_another_dies(
         assert living == [], f"the living worker kept the seam: {living!r}"
 
     _run(data_dir, scenario, count=2)
+
+
+def test_first_recording_does_not_take_the_previous_lease_during_reconnect(data_dir: Path) -> None:
+    from therapy.voice.stream_ingest import StoreAcceptor
+
+    async def scenario(rig: Rig) -> None:
+        session = (await rig.live("first", persona="nico")).session_id
+        await rig.caught_up()
+        binding = rig.dispatcher.first_turn_binding
+
+        def owner(sid: str) -> tuple[str | None, int] | None:
+            return binding(sid, account_id=DEFAULT_ACCOUNT_ID)
+
+        previous = owner(session)
+        assert previous is not None
+        acceptor = StoreAcceptor(lambda: rig.store, lambda _: None, first_turn=owner)
+        pcm = b"\x10\x00" * 1600
+        await rig.seam("hold_before_committed", "arm", page=_PAGE, deadline_s=_HOLD_S)
+        answer = await rig.offered("replacement", page=_PAGE, session=session, persona="nico", capability=object())
+        _connect(rig, answer.pc_id)
+        await until(lambda: _holding(rig, "hold_before_committed") == (answer.pc_id,), "commit held")
+        try:
+            assert not rig.store.has_session(session)
+            ack = await acceptor.accept(session, "opening", pcm, {"existing": True})
+            assert ack.get("reason") == "session_not_stored", ack
+            assert not rig.store.has_session(session)
+        finally:
+            await rig.seam("hold_before_committed", "release", page=_PAGE)
+        await until(lambda: state_of(rig, answer.pc_id) == "live", "new lease committed")
+        current = owner(session)
+        assert current is not None
+        assert current[1] > previous[1]
+        ack = await acceptor.accept(session, "opening", pcm, {"existing": True})
+        assert ack["status"] == "accepted", ack
+        assert rig.store.session_lease(session) == current[1]
+        assert rig.store.session_persona(session) == "nico"
+
+    _run(data_dir, scenario)

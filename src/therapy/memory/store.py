@@ -601,6 +601,10 @@ class VoiceSegmentsMissingError(RuntimeError):
         super().__init__(f"missing voice segments: {', '.join(map(str, self.missing_segments))}")
 
 
+class SessionNotStoredError(RuntimeError):
+    """A stream has neither a stored session nor an owner allowed to create one."""
+
+
 class SessionDeletedError(RuntimeError):
     """The owner deleted this conversation; nothing may land in it again."""
 
@@ -2858,6 +2862,7 @@ class MemoryStore:
         *,
         persona: str | None = None,
         lease_g: int = 0,
+        first_turn: Callable[[str], tuple[str | None, int] | None] | None = None,
         capture_generation: bool = False,
         capture_mode: str | None = None,
     ) -> VoiceIntakeRecord:
@@ -2891,6 +2896,17 @@ class MemoryStore:
         with self._connect() as connection:
             # Serialize ordinal allocation and its placement clock.
             with _voice_write(connection):
+                # A later promotion must see our insert. An earlier one may already
+                # have updated zero rows, so resolve the owner only after BEGIN IMMEDIATE.
+                if first_turn is not None and connection.execute(
+                    "SELECT 1 FROM sessions WHERE id = ?", (session_id,)
+                ).fetchone() is None:
+                    if _session_deleted(connection, session_id):
+                        raise SessionDeletedError(session_id)
+                    binding = first_turn(session_id)
+                    if binding is None:
+                        raise SessionNotStoredError(session_id)
+                    persona, lease_g = binding
                 return self._accept_voice_intake_in_tx(
                     connection,
                     session_id,

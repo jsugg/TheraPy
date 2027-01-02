@@ -161,9 +161,9 @@ def test_the_in_worker_gateway_takes_the_callers_account_as_the_port_names_it(
 # -- Peers and unstored conversations, per account, in main ------------------
 
 
-def _dispatcher(**extra: object) -> WorkerDispatcher:
+def _dispatcher(*, worker_count: int = 1, **extra: object) -> WorkerDispatcher:
     return WorkerDispatcher(
-        worker_count=1,
+        worker_count=worker_count,
         leases=LeaseClock(1),
         ledger=PushLedger(lambda _session: 0),
         resume_grace_s=5.0,
@@ -246,14 +246,53 @@ def test_an_unstored_conversation_is_resumable_only_by_its_own_account() -> None
             _BoundSession,  # pyright: ignore[reportPrivateUsage]
         )
 
-        bound[SessionId("owner-unstored")] = _BoundSession(
-            account=OWNER, persona="owner-persona", persisted=False
+        bound[OWNER, SessionId("owner-unstored")] = _BoundSession(
+            persona="owner-persona", persisted=False
         )
 
         assert main.ephemeral_session("owner-unstored") == EphemeralSession(
             "owner-persona"
         )
         assert main.ephemeral_session("owner-unstored", account_id="member") is None
+        await main.close()
+
+    asyncio.run(scenario())
+
+
+def test_first_voice_stream_needs_the_live_owners_committed_lease() -> None:
+    from therapy.voice.workers.dispatcher import (
+        _BoundSession,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    async def scenario() -> None:
+        main = _dispatcher(worker_count=2)
+        state = main._state  # pyright: ignore[reportPrivateUsage]
+        state.worker_warm(WorkerIndex(1), Incarnation("worker"))
+        slot = _answered(state, OWNER, "first-peer")
+        session = SessionId("a" * 32)
+        state.session_bound(slot, session)
+        bound = main._bound  # pyright: ignore[reportPrivateUsage]
+        bound[OWNER, session] = _BoundSession(persona="nico", persisted=False)
+        state.peer_connected(slot, v=2)
+        state.built(slot, g=1, v=3, lease_g=47)
+        assert main.first_turn_binding(session, account_id=OWNER) is None
+        state.committed(slot, v=4)
+        assert main.first_turn_binding(session, account_id="member") is None
+        member = AccountId("member")
+        state.worker_warm(WorkerIndex(2), Incarnation("worker-2"))
+        other = _answered(state, member, "member-peer")
+        state.session_bound(other, session)
+        bound[member, session] = _BoundSession(persona="luna", persisted=False)
+        state.peer_connected(other, v=2)
+        state.built(other, g=1, v=3, lease_g=55)
+        state.committed(other, v=4)
+        assert main.first_turn_binding(session, account_id=member) == ("luna", 55)
+        assert main.first_turn_binding(session, account_id=OWNER) == ("nico", 47)
+        main.forget_sessions([session], account_id=member)
+        assert main.first_turn_binding(session, account_id=member) is None
+        assert main.first_turn_binding(session, account_id=OWNER) == ("nico", 47)
+        state.retired(slot, now=1)
+        assert main.first_turn_binding(session, account_id=OWNER) is None
         await main.close()
 
     asyncio.run(scenario())

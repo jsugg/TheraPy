@@ -298,9 +298,11 @@ class StoreAcceptor:
         frozen: Callable[[], bool] = lambda: False,
         *,
         writer: Callable[[], AbstractContextManager[bool]] | None = None,
+        first_turn: Callable[[str], tuple[str | None, int] | None] = lambda _: None,
     ) -> None:
         self._store = store
         self._wake = wake
+        self._first_turn = first_turn
         self._writer = writer or (lambda: contextlib.nullcontext(not frozen()))
 
     def admit_onset(
@@ -314,7 +316,11 @@ class StoreAcceptor:
             return record_capture_onset(self._store(), session_id, turn_id, epoch, onset_mono_ms)
 
     def _accept(self, session_id: str, turn_id: str, pcm: bytes, record: Message) -> Message:
-        from therapy.memory.store import SessionDeletedError, VoiceIntakeCapacityError
+        from therapy.memory.store import (
+            SessionDeletedError,
+            SessionNotStoredError,
+            VoiceIntakeCapacityError,
+        )
 
         try:
             with self._writer() as admitted:
@@ -328,17 +334,16 @@ class StoreAcceptor:
                 for expected in (generation, owner_generation):
                     if expected is not None and expected != store.transcript_generation():
                         return audio_turn_ack(turn_id, "rejected", "stale")
-                if store.session_deleted(session_id):
-                    return audio_turn_ack(turn_id, "rejected", "conversation_deleted")
-                if existing and not store.has_session(session_id):
-                    return audio_turn_ack(turn_id, "rejected", "session_not_stored")
                 provenance = json.dumps(record, separators=(",", ":"))
                 intake = store.accept_voice_intake(
                     session_id, turn_id, pcm, RATE,
+                    first_turn=self._first_turn if existing else None,
                     capture_mode=capture_mode if isinstance(capture_mode, str) else None,
                 )
                 if intake.session_id == session_id:
                     store.record_stream_provenance(session_id, turn_id, intake.sha256, provenance)
+        except SessionNotStoredError:
+            return audio_turn_ack(turn_id, "rejected", "session_not_stored")
         except SessionDeletedError:
             return audio_turn_ack(turn_id, "rejected", "conversation_deleted")
         except VoiceIntakeCapacityError:

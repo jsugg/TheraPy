@@ -201,6 +201,7 @@ def session_state_message(
     *,
     owner_generation: str | None = None,
     publication_watermark: int | None = None,
+    first_turn_stream: bool = False,
 ) -> SessionStateMessage:
     """The server-truth chat state, sent when a client reports ready.
 
@@ -223,6 +224,8 @@ def session_state_message(
         "voice_intakes": [dict(intake) for intake in voice_intakes[-limit:]],
         "capabilities": [*stream_ingest.advertised(), VOICE_TURN_UPLOAD, VOICE_SEGMENT_UPLOAD],
     }
+    if first_turn_stream and "voice_stream_v2" in state["capabilities"]:
+        state["capabilities"].append("voice_stream_v2_first_turn")
     if owner_generation is not None:
         state["owner_generation"] = owner_generation
     if publication_watermark is not None:

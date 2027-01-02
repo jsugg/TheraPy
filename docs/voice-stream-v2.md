@@ -200,14 +200,17 @@ positives at 0.99.
 ### turn_begin meta (`voice_stream_v2_meta`)
 
 Four optional `turn_begin` fields say what the POST route is told in its query and
-headers, and the server holds the turn to them the same way:
+headers. An `existing=1` POST requires a stored conversation and returns 404 before
+it exists. A negotiated stream can also use the account's committed first-turn owner.
+While another worker is committing a lease for that session, the stream cannot create
+the first row under the previous lease.
 
 | field | POST equivalent | server check |
 |---|---|---|
 | `capture_mode` | `?capture_mode=` | none; stored with the recording, which makes a `hands_free` turn a possible part of a longer message |
 | `account_id` | `X-Therapy-Account` | at `turn_begin`: must be the signed-in account's id, or `local` without sign-in. Otherwise the turn is refused `account_mismatch` |
 | `owner_generation` | `X-Therapy-Owner-Generation` | at `turn_end`: must be the archive's generation then. Otherwise `rejected`/`stale` |
-| `existing` | `?existing=true` | at `turn_end`, when `true`: the conversation must already be stored. Otherwise `rejected`/`session_not_stored` and no session is created |
+| `existing` | `?existing=true` | at `turn_end`, when `true`: the conversation must be stored or have a committed first-turn owner on this account. Otherwise `rejected`/`session_not_stored` and no session is created |
 
 An absent field is not checked, and an absent `existing` is `false`, so a `turn_begin`
 without them behaves as before. `account_id` is checked on every `turn_begin`; for a
@@ -375,10 +378,14 @@ turn's audio until then.
   reason: "warming"`.
 - `owner_generation` given and not the archive's generation: `rejected`/`stale`. Terminal,
   as the POST route's 412: the recording belongs to an earlier archive.
-- `existing: true` and the conversation is not stored yet: `rejected`/`session_not_stored`.
-  Nothing is stored and no session is created. The first turn of a new conversation is
-  stored by its pipeline, with its persona, so the client delivers this turn on the data
-  channel or by POST, as it would without the socket.
+- For a new conversation the worker advertises `voice_stream_v2_first_turn` in its
+  data channel session message when V2 is enabled. The browser can then stream with
+  `existing: true` before the first release. At `turn_end` the server checks for a
+  committed live owner on this account and stores the session with that owner's
+  persona and lease in the same transaction as the recording. With neither a stored
+  session nor a live binding it returns `rejected`/`session_not_stored` without creating
+  a session. Clients without this negotiation keep the first-turn POST and data
+  channel fallback.
 - No turn by that id bound to this socket: see "Turns, slots and limits" (dropped on a
   superseded socket, otherwise `unknown_turn` or rejected/empty).
 - Samples outside the span become `trimmed` ranges, `[0, first_sample)` and
