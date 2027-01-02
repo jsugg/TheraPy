@@ -129,6 +129,10 @@ class DuplicateClaimError(sqlite3.IntegrityError):
     """An owner edit would collide with another claim's normalized identity."""
 
 
+class EndpointUnavailableError(ValueError):
+    """Raised when an edge's endpoint node is missing, rejected, or superseded."""
+
+
 class BoundaryPreviewMismatch(RuntimeError):
     """Raised when live boundary matches changed or lacked original-file approval."""
 
@@ -5639,6 +5643,7 @@ class UserModel:
         require_proposed: bool = False,
         observation_statement: str | None = None,
         expected: ClaimVersion | None = None,
+        raise_endpoint_error: bool = False,
     ) -> bool:
         """Resolve one claim + validation evidence inside a caller-owned transaction."""
         table = "nodes" if claim_kind == "node" else "edges"
@@ -5665,7 +5670,7 @@ class UserModel:
             ).fetchone()
             disallowed = (
                 {"rejected", "superseded", "needs_revalidation"}
-                if str(row["status"]) != "needs_revalidation"
+                if require_proposed
                 else {"rejected", "superseded"}
             )
             if (
@@ -5674,6 +5679,8 @@ class UserModel:
                 or str(src["status"]) in disallowed
                 or str(dst["status"]) in disallowed
             ):
+                if raise_endpoint_error:
+                    raise EndpointUnavailableError("Connected memory is no longer active")
                 return False
         previous_status = str(row["status"])
         now = _utc_now()
@@ -5744,6 +5751,7 @@ class UserModel:
         delivery_id: str | None,
         observation_statement: str | None = None,
         expected: ClaimVersion | None = None,
+        raise_endpoint_error: bool = False,
     ) -> bool:
         release_same_thread_handoff()
         with self._connect() as connection:
@@ -5757,6 +5765,7 @@ class UserModel:
                     session_id=session_id,
                     delivery_id=delivery_id,
                     observation_statement=observation_statement,
+                    raise_endpoint_error=raise_endpoint_error,
                     expected=expected,
                 )
 
@@ -5768,6 +5777,7 @@ class UserModel:
         statement: str,
         *,
         expected_last_seen: str | None = None,
+        raise_endpoint_error: bool = False,
     ) -> bool:
         """Only resolve the observation the owner actually reviewed."""
         return self.resolve_claim(
@@ -5777,6 +5787,7 @@ class UserModel:
             session_id=None,
             delivery_id=None,
             observation_statement=statement,
+            raise_endpoint_error=raise_endpoint_error,
             expected=(statement, expected_last_seen),
         )
 
@@ -6432,6 +6443,8 @@ __all__ = [
     "BoundaryPreview",
     "BoundaryPreviewMismatch",
     "ClaimEvidence",
+    "DuplicateClaimError",
+    "EndpointUnavailableError",
     "GraphContext",
     "GraphContextProvider",
     "GraphEdge",

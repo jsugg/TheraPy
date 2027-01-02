@@ -382,6 +382,7 @@ body {
   border-radius: 1rem;
   background: var(--ink-100);
 }
+.model-item[data-pending-action] { opacity: 0.55; transition: opacity .15s ease; }
 /* Body size, like a message: the serif section heading above stays the larger voice. */
 .model-item strong { font-size: var(--t-body); font-weight: 500; line-height: 1.45; text-wrap: pretty; }
 .model-item .meta { color: var(--muted, #52665d); font-size: .8rem; margin: .25rem 0 .55rem; }

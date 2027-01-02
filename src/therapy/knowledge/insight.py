@@ -2757,6 +2757,8 @@ class InsightService:
         connection: sqlite3.Connection,
         claim_kind: ClaimKind,
         claim_id: int,
+        *,
+        defer_endpoint_status: bool = False,
     ) -> bool:
         """Verify inside an active transaction that a claim and its edge endpoints stay eligible."""
         never_store = [
@@ -2794,14 +2796,13 @@ class InsightService:
         dst = connection.execute(
             "SELECT status, statement FROM nodes WHERE id = ?", (int(edge["dst"]),)
         ).fetchone()
-        if src is None or dst is None:
-            return False
         disallowed = {"rejected", "superseded", "needs_revalidation"}
-        if str(src["status"]) in disallowed or str(dst["status"]) in disallowed:
-            return False
-        return not _blocked(str(src["statement"])) and not _blocked(
-            str(dst["statement"])
-        )
+        for endpoint in (src, dst):
+            if not defer_endpoint_status and (endpoint is None or endpoint["status"] in disallowed):
+                return False
+            if endpoint is not None and _blocked(str(endpoint["statement"])):
+                return False
+        return True
 
     @staticmethod
     def _delivery_is_immediately_preceding_tx(
@@ -3248,6 +3249,8 @@ class InsightService:
         *,
         session_id: str | None = None,
         expected: ClaimVersion | None = None,
+        direct_edge_confirmation: bool = False,
+        raise_endpoint_error: bool = False,
     ) -> InsightRecord | None:
         """Resolve one owner-selected queue record and its exact graph claim."""
         with self._connect() as connection, connection:
@@ -3258,17 +3261,21 @@ class InsightService:
             if row is None or row["state"] not in {"queued", "delivered", "shown", "snoozed"}:
                 return None
             insight = self._shape(row)
-            if not self._claim_valid_for_insight_tx(
-                connection, insight["claim_kind"], insight["claim_id"]
-            ):
-                return None
+            kind, claim_id = insight["claim_kind"], insight["claim_id"]
+            if not self._claim_valid_for_insight_tx(connection, kind, claim_id):
+                # Memories checks endpoint status at the write, retaining the proposal and boundary checks.
+                if not direct_edge_confirmation or not self._claim_valid_for_insight_tx(
+                    connection, kind, claim_id, defer_endpoint_status=True,
+                ):
+                    return None
             snapshot = insight["statement_snapshot"]
             if expected is not None and expected[0] not in (None, snapshot):
                 return None
             if not self.model.resolve_claim_tx(
                 connection, insight["claim_kind"], insight["claim_id"], target,
                 session_id=session_id, delivery_id=insight["delivery_token"],
-                require_proposed=True,
+                require_proposed=not direct_edge_confirmation,
+                raise_endpoint_error=raise_endpoint_error,
                 expected=(snapshot, expected[1] if expected is not None else None),
             ):
                 return None
@@ -3295,6 +3302,7 @@ class InsightService:
         target: Literal["confirmed", "rejected"],
         *,
         expected: ClaimVersion | None = None,
+        raise_endpoint_error: bool = False,
     ) -> bool:
         """Resolve the active queue record for a claim, or the bare proposal."""
         self.sync_proposals()
@@ -3314,9 +3322,14 @@ class InsightService:
             else self.model.get_edge(claim_id)
         )
         if active is not None and claim is not None and claim["status"] == "proposed":
-            return self.resolve(active["id"], target, expected=expected) is not None
+            return self.resolve(
+                active["id"], target, expected=expected,
+                direct_edge_confirmation=claim_kind == "edge" and target == "confirmed",
+                raise_endpoint_error=raise_endpoint_error,
+            ) is not None
         changed = self.model.resolve_claim(
             claim_kind, claim_id, target, session_id=None, delivery_id=None, expected=expected,
+            raise_endpoint_error=raise_endpoint_error,
         )
         if changed:
             if active is not None:

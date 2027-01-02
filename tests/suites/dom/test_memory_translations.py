@@ -193,7 +193,7 @@ def test_translation_does_not_overwrite_a_claim_or_its_evidence(app: AppHarness)
     }
 
 
-@pytest.mark.parametrize("change", ["account", "language", "refresh"])
+@pytest.mark.parametrize("change", ["account", "language", "refresh", "pagehide"])
 def test_late_translation_cannot_change_a_different_view(app: AppHarness, change: str) -> None:
     _show(app)
     page = app.page
@@ -203,6 +203,10 @@ def test_late_translation_cannot_change_a_different_view(app: AppHarness, change
     if change == "refresh":
         _stub(app, nodes=[_claim(7, statement="Changed claim.")])
         page.evaluate("() => loadWorkspace()")
+    elif change == "pagehide":
+        page.evaluate("() => window.dispatchEvent(new Event('pagehide'))")
+        expect(page.locator(_BUTTON)).to_be_visible(timeout=1200)
+        expect(page.locator(_BUTTON)).to_be_enabled()
     elif change == "account":
         page.evaluate("() => document.dispatchEvent(new Event('therapy:account-changed'))")
     else:
@@ -534,7 +538,7 @@ def test_child_tab_waits_for_memories_and_translates_once_per_visit(app: AppHarn
 
 
 @pytest.mark.fake_clock
-@pytest.mark.parametrize("change", ["language", "account", "none"])
+@pytest.mark.parametrize("change", ["language", "account", "none", "pagehide", "originals"])
 def test_review_translated_reflection_checks_original_before_save(app: AppHarness, change: str) -> None:
     page = app.page
     page.evaluate("() => {window.TherapyAccountGate = {settled:true,accountId:'owner-7'}; I18n.setLocale('pt')}")
@@ -563,8 +567,23 @@ def test_review_translated_reflection_checks_original_before_save(app: AppHarnes
     item.locator('.item-actions button[data-reflection-action="confirm"]').click()
     expect(page.locator(".sheet.show")).to_contain_text(_ORIGINAL)
     expect(page.locator(".sheet.show .sub")).to_contain_text("Eu restauro relógios.")
+    if change == "pagehide":
+        page.evaluate("() => window.dispatchEvent(new Event('pagehide'))")
+    elif change == "originals":
+        page.locator(_BUTTON).evaluate("button => button.click()")
     page.locator('.sheet.show .opt[data-id="confirm"]').click()
+    if change == "pagehide":
+        expect(item.locator('[data-reflection-action="confirm"]')).to_be_enabled(timeout=1500)
+        app.fast_forward(6)
+        assert not sent
+        return
     expect(page.locator(".toast .undo")).to_be_visible()
+    if change == "originals":
+        expect(page.locator(".toast .undo")).to_have_text(page.evaluate("I18n.t('undo')"), timeout=1500)
+        page.locator(".toast .undo").click()
+        app.fast_forward(6)
+        assert not sent
+        return
     if change == "none":
         with page.expect_request("**" + path):
             app.fast_forward(6)
@@ -580,3 +599,64 @@ def test_review_translated_reflection_checks_original_before_save(app: AppHarnes
     app.fast_forward(6)
     assert not page.evaluate("() => Toast.hasPendingAction()")
     assert not sent
+
+
+@pytest.mark.fake_clock
+@pytest.mark.parametrize("translated", [False, True])
+def test_pagehide_cancels_save_and_keeps_originals_actionable(app: AppHarness, translated: bool) -> None:
+    page = app.page
+    page.set_viewport_size({"width": 390, "height": 820})
+    page.evaluate("() => I18n.setLocale('pt')")
+    _stub(app, nodes=[_claim(7, status="observation", statement=_ORIGINAL),
+                      _claim(8, status="observation", statement="Descanso.", statement_language="pt")])
+    app.api[_TRANSLATE] = _result(_PORTUGUESE)
+    path = "/api/graph/nodes/8/review"
+    app.api[path] = {"ok": True}
+    page.evaluate("() => setWorkspaceVisible(true)")
+    statements = page.locator("#model-nodes .claim-statement")
+    if translated:
+        _request(app)
+        expect(statements.first).to_have_text(_PORTUGUESE)
+    saves = page.locator("#model-nodes .claim-decide .confirm")
+    saves.first.click()
+    if translated:
+        page.locator('.sheet.show .opt[data-id="confirm"]').click()
+    expect(page.locator(".toast .undo")).to_be_visible()
+    page.evaluate("() => window.dispatchEvent(new Event('pagehide'))")
+    assert not page.evaluate("() => Toast.hasPendingAction()")
+    expect(statements).to_have_text([_ORIGINAL, "Descanso."])
+    expect(page.locator("#model-nodes .claim-translation")).to_have_count(0)
+    saves.last.click()
+    expect(page.locator(".toast .undo")).to_be_visible(timeout=1200)
+    with page.expect_request("**" + path) as saved:
+        app.fast_forward(5)
+    assert saved.value.method == "POST"
+    assert saved.value.post_data_json == {
+        "decision": "save", "statement": "Descanso.", "expected_last_seen": _claim(8)["last_seen"],
+    }
+
+
+@pytest.mark.fake_clock
+def test_reopen_after_failed_refresh_keeps_original_actionable(app: AppHarness) -> None:
+    page = app.page
+    _show(app, width=320)
+    app.api[_TRANSLATE] = _result(_PORTUGUESE)
+    _request(app)
+    statement = page.locator("#model-nodes .claim-statement")
+    expect(statement).to_have_text(_PORTUGUESE)
+    page.locator("#model-close").click()
+    expect(statement).to_have_text(_ORIGINAL)
+    app.break_endpoint("/api/graph")
+    with page.expect_response(lambda r: r.url.split("?")[0].endswith("/api/graph")) as reload:
+        page.evaluate("() => setWorkspaceVisible(true)")
+    assert reload.value.status == 503
+    expect(page.locator("#model-nodes")).not_to_have_attribute("aria-busy", "true")
+    path = "/api/graph/nodes/7/review"
+    app.api[path] = {"ok": True}
+    page.locator("#model-nodes .claim-decide .confirm").click()
+    expect(page.locator(".toast .undo")).to_be_visible(timeout=1500)
+    with page.expect_request("**" + path) as saved:
+        app.fast_forward(5)
+    assert saved.value.post_data_json == {
+        "decision": "save", "statement": _ORIGINAL, "expected_last_seen": _claim(7)["last_seen"],
+    }

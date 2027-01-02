@@ -5,13 +5,15 @@
   const panels = [];
 
   let view = null;
+  let translationToken = 0;
   const controls = document.createElement("div");
   const toggle = document.createElement("button");
   const status = document.createElement("span");
   const stop = document.createElement("button");
 
   window.MemorySurface = Object.freeze({
-    init, select, setClaims, statement, clearTranslations, bindPushSettings, bindCheckIns, digestText,
+    init, select, setClaims, statement, invalidateTranslations, clearTranslations,
+    bindPushSettings, bindCheckIns, digestText,
     decorate, appendQuote, counts, approve, accountHeaders, defer, current,
     renderReflectionControls, formatReflectionStatus,
   });
@@ -33,7 +35,8 @@
       cleanupTitle: "Remove references to “{value}”?",
       cleanupDetails: "Explanations to remove ({explanations}) · Saved copies to update ({copies}). This cannot be undone.",
       cleanupSchedules: "Removing the topic will pause scheduled check-ins ({schedules}).",
-      memoryChanged: "This memory changed. Reopen Memories to review the latest version.",
+      memoryChanged: "This memory changed. Updating to the latest version.",
+      memoryEndpointUnavailable: "This connection can’t be saved because a linked memory was declined or removed.",
       pushSettings: "Settings", pushSetupFailed: "Couldn’t turn on notifications. Please try again.",
       pushPermissionGranted: "Your browser allows notifications. Turn them on here to finish setup.",
       pushPreparing: "Preparing", pushPreparingDetail: "Getting this device ready for notifications…",
@@ -101,7 +104,8 @@
       cleanupTitle: "Remover referências a “{value}”?",
       cleanupDetails: "Explicações a remover ({explanations}) · Cópias salvas a atualizar ({copies}). Essa ação não pode ser desfeita.",
       cleanupSchedules: "A remoção do tema vai pausar os agendamentos ({schedules}).",
-      memoryChanged: "Esta memória mudou. Reabra Memórias para ver a versão atual.",
+      memoryChanged: "Esta memória mudou. Atualizando para a versão atual.",
+      memoryEndpointUnavailable: "Esta conexão não pode ser salva porque uma memória ligada foi recusada ou removida.",
       pushSettings: "Ajustes", pushSetupFailed: "Não foi possível ativar as notificações. Tente de novo.",
       pushPermissionGranted: "O navegador permite notificações. Ative-as aqui para concluir a configuração.",
       pushPreparing: "Preparando", pushPreparingDetail: "Preparando este dispositivo para receber notificações…",
@@ -169,7 +173,8 @@
       cleanupTitle: "¿Eliminar referencias a «{value}»?",
       cleanupDetails: "Explicaciones para eliminar ({explanations}) · Copias guardadas para actualizar ({copies}). Esta acción no se puede deshacer.",
       cleanupSchedules: "Al eliminar el tema, se pausarán los avisos programados ({schedules}).",
-      memoryChanged: "Este recuerdo cambió. Vuelve a abrir Recuerdos para ver la versión actual.",
+      memoryChanged: "Este recuerdo cambió. Actualizando a la versión actual.",
+      memoryEndpointUnavailable: "Esta conexión no se puede guardar porque un recuerdo vinculado fue rechazado o eliminado.",
       pushSettings: "Ajustes", pushSetupFailed: "No se pudieron activar las notificaciones. Inténtalo de nuevo.",
       pushPermissionGranted: "Tu navegador permite las notificaciones. Actívalas aquí para terminar la configuración.",
       pushPreparing: "Preparando", pushPreparingDetail: "Preparando este dispositivo para recibir notificaciones…",
@@ -276,6 +281,7 @@
     const active = view;
     if (!active) return false;
     if (!active.failed && !active.show) return true;
+    const token = translationToken;
     const translated = active.show && active.translations.get(claim);
     const subtitle = translated
       ? [claim.statement, "", I18n.t("translatedLabel"), translated].join("\n")
@@ -285,7 +291,7 @@
       options: [{ id: "confirm", label: I18n.t("confirm"), description: I18n.t("originalNotice") }],
       cancelLabel: I18n.t("cancel"),
     });
-    return active === view && choice === "confirm";
+    return active === view && token === translationToken && choice === "confirm";
   }
 
   function defer(options) {
@@ -311,8 +317,10 @@
       onError: error => {
         if (error.status !== 409 || error.code === "duplicate_claim") return options.onError(error);
         options.onUndo?.();
-        clearTranslations();
-        Toast.show({ message: I18n.t("memoryChanged"), duration: 6000 });
+        invalidateTranslations();
+        void options.onConflict?.();
+        const message = error.code === "endpoint_unavailable" ? "memoryEndpointUnavailable" : "memoryChanged";
+        Toast.show({ message: I18n.t(message), duration: 6000 });
       },
     });
     listen("addEventListener");
@@ -334,10 +342,11 @@
     }
     const names = new Map(view.payload.nodes.map(node => [node.id, statement(node)]));
     for (const item of document.querySelectorAll("#memory-panel-memories [data-claim-id]")) {
-      if (item.inert) continue;
       const claim = view.claims.get(item.dataset.claimKind + ":" + item.dataset.claimId);
       if (!claim) continue;
-      item.querySelector(".claim-statement").textContent = statement(claim);
+      if (item.dataset.pendingAction !== "edit") {
+        item.querySelector(".claim-statement").textContent = statement(claim);
+      }
       decorate(item, claim);
       const link = item.querySelector(".claim-relationship");
       if (link) link.textContent = view.relationship(claim, names);
@@ -352,8 +361,18 @@
     view.draw(view.payload);
   }
 
+  function invalidateTranslations() {
+    ++translationToken;
+    if (!view) return;
+    if (view.show || view.failed) display(false);
+    delete view.translations;
+    toggle.disabled = false;
+    toggle.textContent = I18n.t("translateMemories");
+    status.textContent = "";
+  }
+
   function clearTranslations() {
-    if (view?.show || view?.failed) display(false);
+    invalidateTranslations();
     view = null;
     controls.hidden = true;
   }
@@ -369,6 +388,7 @@
   }
 
   function setClaims(payload, api, draw, relationship, opening = false) {
+    ++translationToken;
     const claims = new Map();
     for (const node of payload.nodes) claims.set("node:" + node.id, node);
     for (const edge of payload.edges) claims.set("edge:" + edge.id, edge);
@@ -398,6 +418,8 @@
   async function translate(automatic = false) {
     const active = view;
     if (!active?.eligible.size) return;
+    const token = translationToken;
+    const stale = () => active !== view || token !== translationToken;
     if (active.translations) {
       display(!active.show, active.show ? "" : "translatedMemories");
       return;
@@ -414,7 +436,7 @@
         title: I18n.plural("translationCount", active.eligible.size), subtitle: I18n.t("translateNotice"),
         options, cancelLabel: I18n.t("cancel"),
       });
-      if (active !== view || toggle.disabled || key !== visitKey()) return;
+      if (stale() || toggle.disabled || key !== visitKey()) return;
       if (choice === "visits" && key) {
         try {
           localStorage.setItem(key, "1");
@@ -450,7 +472,7 @@
           method: "POST", headers: { "Content-Type": "application/json", ...accountHeaders() },
           body: JSON.stringify({ language, items: batch, revision }),
         });
-        if (active !== view) return;
+        if (stale()) return;
         if (automatic && (key !== visitKey() || !enabled(key))) {
           display(false);
           return;
@@ -472,7 +494,7 @@
       active.translations = translations;
       display(true, "translatedMemories");
     } catch {
-      if (active === view) display(false, "translationFailed");
+      if (!stale()) display(false, "translationFailed");
     }
   }
 
@@ -482,7 +504,6 @@
     }
     if (!view) return;
     const { payload, api, draw, relationship } = view;
-    clearTranslations();
     setClaims(payload, api, draw, relationship);
     display(false);
   });
@@ -490,7 +511,7 @@
     if (view && !document.getElementById("model-workspace").hidden) window.Sheet?.close();
     clearTranslations();
   });
-  window.addEventListener("pagehide", clearTranslations);
+  window.addEventListener("pagehide", invalidateTranslations);
 
   function waitingText(message) {
     if (message.channel === "check_in") {
@@ -569,6 +590,7 @@
         await onDone?.("snooze", reflection);
       }),
       makeBtn("reflectionMakesSense", "confirm", async () => {
+        const deferConfirm = Boolean(claim && (view?.show || view?.failed));
         if (claim && !await approve(claim)) {
           bar.querySelectorAll("button").forEach((b) => { b.disabled = false; });
           return;
@@ -578,7 +600,7 @@
         const version = {};
         if (reflection.statement_snapshot) version.expected_statement = reflection.statement_snapshot;
         if (claim?.last_seen) version.expected_last_seen = claim.last_seen;
-        if (claim && (view?.show || view?.failed)) {
+        if (deferConfirm) {
           defer({
             message: I18n.t("changePending"),
             undoLabel: I18n.t("undo"),
@@ -592,6 +614,7 @@
               });
               await onDone?.("confirm", reflection);
             },
+            onConflict: onDone,
             onError: Toast.reportFailure,
           });
           return;
