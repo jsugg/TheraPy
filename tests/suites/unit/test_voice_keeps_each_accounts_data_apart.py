@@ -288,6 +288,9 @@ def test_first_voice_stream_needs_the_live_owners_committed_lease() -> None:
         state.committed(other, v=4)
         assert main.first_turn_binding(session, account_id=member) == ("luna", 55)
         assert main.first_turn_binding(session, account_id=OWNER) == ("nico", 47)
+        main.forget_sessions([session], account_id=member)
+        assert main.first_turn_binding(session, account_id=member) is None
+        assert main.first_turn_binding(session, account_id=OWNER) == ("nico", 47)
         state.retired(slot, now=1)
         assert main.first_turn_binding(session, account_id=OWNER) is None
         await main.close()

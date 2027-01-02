@@ -86,7 +86,9 @@ class ForgetsSessions(Protocol):
     On its event loop (R11).
     """
 
-    def forget_sessions(self, session_ids: Iterable[str] | None = None) -> None: ...
+    def forget_sessions(
+        self, session_ids: Iterable[str] | None = None, *, account_id: str = DEFAULT_ACCOUNT_ID,
+    ) -> None: ...
 
 
 @runtime_checkable

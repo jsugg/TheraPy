@@ -200,7 +200,9 @@ class _Forgets:
     def __init__(self) -> None:
         self.forgotten: list[tuple[str, ...] | None] = []
 
-    def forget_sessions(self, session_ids: tuple[str, ...] | None = None) -> None:
+    def forget_sessions(
+        self, session_ids: tuple[str, ...] | None = None, *, account_id: str = DEFAULT_ACCOUNT_ID,
+    ) -> None:
         self.forgotten.append(session_ids)
 
 

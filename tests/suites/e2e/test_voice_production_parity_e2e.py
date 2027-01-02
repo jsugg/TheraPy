@@ -671,6 +671,8 @@ def test_authenticated_real_transport_voice_parity(
         server = OutageServer(
             workers=1,
             extra_env={
+                # Match staging. Smart Turn's mel transform shares the host with the live microphone.
+                "OPENBLAS_NUM_THREADS": "1",
                 "THERAPY_AUTH": "required",
                 "THERAPY_VOICE_STREAM_V2": stream,
                 "THERAPY_PUBLIC_URL": origin,
@@ -1058,7 +1060,12 @@ def test_authenticated_real_transport_voice_parity(
                 engine,
                 "expected /api/voice/stream WebSocket under V2=1",
             )
-            assert turn_1_posts == [], (engine, turn_1_posts)
+            assert turn_1_posts == [], (
+                engine, turn_1_posts, page.evaluate("() => [window.__parityDrafts, window.__staged_turns]"),
+                [msg for msg in ws_sent_text if msg.get("turn_id") == turn_1 and msg["type"] == "turn_end"],
+                [msg for msg in ws_recv_text if msg.get("turn_id") == turn_1 and msg["type"] == "audio_turn_ack"],
+                session.console[-15:],
+            )
             _assert_ws_stream_turn(
                 turn_1, only_session_id, intake_sha_by_turn[turn_1], first_mode,
                 ws_sent_text, ws_sent_binary, ws_recv_text, dc_turns,

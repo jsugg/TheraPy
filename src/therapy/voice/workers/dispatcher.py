@@ -1114,16 +1114,16 @@ class WorkerDispatcher:
             session = self.ephemeral_session(session_id, account_id=account_id)
             return (session.persona, slot.committed_lease_g) if session is not None else None
 
-    def forget_sessions(self, session_ids: Iterable[str] | None = None) -> None:
+    def forget_sessions(
+        self, session_ids: Iterable[str] | None = None, *, account_id: str = DEFAULT_ACCOUNT_ID,
+    ) -> None:
         """Drop what the store no longer says: a deletion's ids, or all after a
         restore or an erase. On the loop (R11)."""
         if session_ids is None:
             self._bound.clear()
             return
-        forgotten = set(session_ids)
-        for key in list(self._bound):
-            if key[1] in forgotten:
-                del self._bound[key]
+        for session_id in session_ids:
+            self._bound.pop((AccountId(account_id), SessionId(session_id)), None)
 
     def hosts_session(self, account_id: str, session_id: str) -> bool:
         """§6.5's "live": any slot of it, RESERVED through DEPARTING."""

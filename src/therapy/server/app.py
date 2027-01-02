@@ -4606,7 +4606,7 @@ def delete_session(
             )
             gateway = _voice_gateway
             if isinstance(gateway, ForgetsSessions):
-                from_thread.run_sync(gateway.forget_sessions, (session_id,))
+                from_thread.run_sync(partial(gateway.forget_sessions, (session_id,), account_id=_gateway_account()))
         reported: str | None = mode
         token = finish if finish is not None else store.session_delete_pending(session_id)
         if token is not None:
