@@ -11527,8 +11527,7 @@ function claimSelector(kind, claimId) {
 }
 
 function graphClaim(kind, claimId) {
-  const claims = kind === "node" ? graphPayload.nodes : graphPayload.edges;
-  return claims.find(claim => claim.id === claimId);
+  return (kind === "node" ? graphPayload?.nodes : graphPayload?.edges)?.find(claim => claim.id === claimId);
 }
 
 function markPendingClaim(item, pending) {
@@ -11557,7 +11556,11 @@ async function timedClaimRequest(path, options) {
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(new DOMException("Request timed out", "TimeoutError")), 15000);
   try {
-    return await api(path, { ...options, signal: controller.signal });
+    const result = await api(path, { ...options, signal: controller.signal });
+    if (controller.signal.aborted) {
+      throw controller.signal.reason || new DOMException("Request timed out", "TimeoutError");
+    }
+    return result;
   } finally {
     window.clearTimeout(timer);
   }
@@ -13153,6 +13156,7 @@ async function loadWorkspace(opening = false, previous = null, onGraph = null) {
     };
     const graph = () => readGraph(`/api/graph?${params}`, { headers: MemorySurface.accountHeaders() }).then(payload => {
       if (!current()) return;
+      if (!Array.isArray(payload?.nodes) || !Array.isArray(payload?.edges)) throw new Error("Invalid graph response");
       graphPayload = payload;
       MemorySurface.setClaims(payload, api, drawGraph, claimRelationship, opening === true);
       finishGraph();

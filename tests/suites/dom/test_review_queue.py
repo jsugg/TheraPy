@@ -735,6 +735,52 @@ def test_post_write_graph_failure_unlocks_before_research(app: AppHarness, failu
 
 
 @pytest.mark.fake_clock
+@pytest.mark.parametrize("body", ["stalled", "malformed"])
+def test_invalid_graph_body_after_edit_keeps_cards_actionable(app: AppHarness, body: str) -> None:
+    page = app.page
+    first, second = _observations(app, 390)
+    first.locator(".claim-more").click()
+    page.locator('.sheet.show .opt[data-id="edit"]').click()
+    first.locator("textarea").fill("Edited statement")
+    first.locator('.claim-inline-editor button[data-i18n="save"]').click()
+    expect(first).to_have_attribute("data-pending-action", "edit")
+    path = "/api/graph/nodes/7"
+    app.api[path] = {"ok": True}
+    app.hang("/api/research")
+    page.evaluate("""body => {
+        const send = window.fetch;
+        window.fetch = async (path, options) => {
+            if (!path.startsWith("/api/graph?")) return send(path, options);
+            window.fetch = send;
+            window.graphRead = options.signal;
+            if (body === "malformed") return Response.json({});
+            return new Response(new ReadableStream({
+                start(stream) {
+                    stream.enqueue(new TextEncoder().encode('{"nodes":'));
+                    options.signal.addEventListener("abort", () => stream.error(options.signal.reason));
+                }
+            }));
+        };
+    }""", body)
+    with page.expect_response("**" + path) as edit:
+        app.fast_forward(5)
+    assert edit.value.status == 200
+    assert edit.value.request.method == "PATCH"
+    page.wait_for_function("() => !!window.graphRead")
+    if body == "stalled":
+        expect(first).to_have_js_property("inert", True)
+        app.fast_forward(15)
+        assert page.evaluate("() => window.graphRead.aborted")
+    expect(first).to_have_js_property("inert", False, timeout=1500)
+    assert first.get_attribute("data-pending-action") is None
+    assert page.evaluate("() => graphPayload") == app.api["/api/graph"]
+    _confirm(second).click()
+    with page.expect_request("**/api/graph/nodes/8/review") as saved:
+        app.fast_forward(5)
+    assert saved.value.method == "POST"
+
+
+@pytest.mark.fake_clock
 def test_write_timeout_keeps_reconciliation_pending(app: AppHarness) -> None:
     page = app.page
     first, _ = _observations(app, 390)
