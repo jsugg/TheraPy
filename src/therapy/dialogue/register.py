@@ -3,11 +3,16 @@
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, cast
 
 from therapy.perception.emotion import EmotionFrame
 from therapy.perception.emotion_adapter import TurnEmotion, from_record
-from therapy.perception.emotion_mapping import EmotionMapping, ProductEmotion
+from therapy.perception.emotion_mapping import (
+    LABEL_SET_8,
+    EmotionMapping,
+    ProductEmotion,
+)
+from therapy.perception.ser_trajectory import summarize_v3_vocal_tone
 
 type Register = Literal["neutral", "supportive", "direct"]
 type AvatarRegisterState = Literal["neutral", "supportive", "engaged"]
@@ -91,14 +96,14 @@ class AdaptiveRegister:
         self._current: Register = "neutral"
         self._pending: Register | None = None
 
-    def _project(self, emotion: object) -> ProductEmotion | None:
+    def _project(self, emotion: object) -> tuple[ProductEmotion | None, Literal["distressed", "ready", "neutral"] | None]:
         if (
             not isinstance(emotion, TurnEmotion)
             or emotion.status != "ok"
             or not isinstance(emotion.frame, EmotionFrame)
             or not isinstance(emotion.record, Mapping)
         ):
-            return None
+            return None, None
         try:
             checked = from_record(
                 emotion.turn_id,
@@ -108,20 +113,44 @@ class AdaptiveRegister:
             )
             frame = checked.frame
             if frame is None or checked.record is None or frame != emotion.frame:
-                return None
+                return None, None
             confidence = checked.record.get("confidence")
             top = checked.record.get("top_label")
             if (
                 not isinstance(confidence, int | float)
                 or isinstance(confidence, bool)
-                or not 0.7 <= confidence <= 1
                 or not isinstance(top, str)
                 or frame.raw_labels[top] < max(frame.raw_labels.values())
             ):
-                return None
-            return self._mapping.project(checked)
+                return None, None
+            product = self._mapping.project(checked)
+            if product is None:
+                return None, None
+            if (
+                checked.record.get("schema_version") == "ser.utterance/v3"
+                and checked.record.get("label_set_id") == LABEL_SET_8
+                and checked.record.get("dimensions") is not None
+            ):
+                summary = summarize_v3_vocal_tone(
+                    frame.raw_labels,
+                    top_label=top,
+                    dimensions=cast(Mapping[str, float], checked.record["dimensions"]),
+                    frames=cast(list[Mapping[str, object]] | None, checked.record.get("frames")),
+                )
+                if summary.tier == "clear_neg" or summary.shift in ("neg", "both"):
+                    return product, "distressed"
+                if summary.tier == "clear_pos":
+                    return product, "ready"
+                return product, "neutral"
+            if not 0.7 <= confidence <= 1:
+                return None, None
+            if product.emotion in _DISTRESSED_EMOTIONS:
+                return product, "distressed"
+            if product.emotion in _READY_EMOTIONS:
+                return product, "ready"
+            return product, "neutral"
         except (AttributeError, KeyError, TypeError, ValueError):
-            return None
+            return None, None
 
     def update(
         self,
@@ -136,15 +165,11 @@ class AdaptiveRegister:
             else ""
         )
         grounded = grounded is True
-        product = self._project(emotion)
-        if _DISTRESS.search(text) or (
-            product is not None and product.emotion in _DISTRESSED_EMOTIONS
-        ):
+        product, voice_cue = self._project(emotion)
+        if _DISTRESS.search(text) or voice_cue == "distressed":
             self._current, self._pending = "supportive", None
             return self._current
-        ready = bool(_READY.search(text)) or (
-            product is not None and product.emotion in _READY_EMOTIONS
-        )
+        ready = bool(_READY.search(text)) or voice_cue == "ready"
         if (
             _NOT_READY.search(text)
             or (product is None and not ready)

@@ -457,3 +457,102 @@ def test_malformed_text_preserves_independent_grounded_voice_readiness() -> None
             )
             == expected
         )
+
+
+def _v3_dist(**overrides: float) -> dict[str, float]:
+    missing = [lbl for lbl in LABELS if lbl not in overrides]
+    each = (1.0 - sum(overrides.values())) / len(missing) if missing else 0.0
+    scores = {lbl: overrides.get(lbl, each) for lbl in LABELS}
+    top = max(scores, key=lambda lbl: scores[lbl])
+    scores[top] += 1.0 - sum(scores.values())
+    return scores
+
+
+def _v3_reading(
+    frames_spec: list[tuple[float, float, dict[str, float], dict[str, float]]],
+) -> TurnEmotion:
+    weights = [end - start for start, end, _, _ in frames_spec]
+    total_w = sum(weights)
+    labels = {
+        lbl: sum(w * sc[lbl] for w, (_, _, sc, _) in zip(weights, frames_spec, strict=True)) / total_w
+        for lbl in LABELS
+    }
+    top = max(LABELS, key=lambda lbl: labels[lbl])
+    labels[top] += 1.0 - sum(labels.values())
+    dims = {
+        ax: sum(w * d[ax] for w, (_, _, _, d) in zip(weights, frames_spec, strict=True)) / total_w
+        for ax in ("valence", "arousal", "dominance")
+    }
+    ranked = sorted(labels.values(), reverse=True)
+    record: dict[str, object] = {
+        "schema_version": "ser.utterance/v3",
+        "ser_version": "1.8.1",
+        "model_id": "v181-parakeet-nocons-env-nat-dynint8",
+        "model_sha256": "320a9b6ce2f7571f944579fc3135f8cbd965f500a04f136e56ccbd73b1148627",
+        "label_set_id": LABEL_SET_8,
+        "status": "ok",
+        "labels": labels,
+        "top_label": top,
+        "confidence": labels[top],
+        "confidence_floor": 0.30,
+        "dimensions": dims,
+        "uncertainty": {
+            "entropy": 1.2,
+            "normalized_entropy": 0.58,
+            "top2_margin": ranked[0] - ranked[1],
+        },
+        "frames": [
+            {"start_s": start, "end_s": end, "labels": sc, "dimensions": d}
+            for start, end, sc, d in frames_spec
+        ],
+    }
+    result = from_record("turn-v3", 0.0, frames_spec[-1][1], record)
+    assert result.status == "ok"
+    return result
+
+
+def test_v3_split_negative_and_late_shift_soften_register_below_legacy_0_7_gate() -> None:
+    adapter = service()
+    # Two clear_pos v3 turns (~0.45 happy confidence, below legacy 0.70 gate) establish direct mode when grounded.
+    pos_scores = _v3_dist(happy=0.45, surprised=0.05, neutral=0.30, calm=0.12)
+    pos_dims = {"valence": 0.30, "arousal": -0.25, "dominance": 0.08}
+    assert adapter.update(emotion=_v3_reading([(0.0, 2.0, pos_scores, pos_dims)]), grounded=True) == "neutral"
+    assert adapter.update(emotion=_v3_reading([(0.0, 2.0, pos_scores, pos_dims)]), grounded=True) == "direct"
+
+    # Split-negative v3 reading where top_label is neutral (0.35) but p_neg=0.57 -> softens immediately to supportive.
+    split_neg = _v3_reading(
+        [
+            (
+                0.0,
+                2.5,
+                _v3_dist(neutral=0.35, sad=0.28, angry=0.21, fearful=0.05, disgust=0.03, calm=0.04),
+                {"valence": -0.28, "arousal": -0.55, "dominance": -0.04},
+            )
+        ]
+    )
+    assert adapter.update(emotion=split_neg, grounded=True) == "supportive"
+
+    # Re-establish direct, then send a mostly steady turn with a late heavy sad shift -> softens immediately.
+    adapter.update(emotion=_v3_reading([(0.0, 2.0, pos_scores, pos_dims)]), grounded=True)
+    assert adapter.update(emotion=_v3_reading([(0.0, 2.0, pos_scores, pos_dims)]), grounded=True) == "direct"
+    steady_sc = _v3_dist(neutral=0.46, calm=0.34)
+    steady_d = {"valence": 0.02, "arousal": -0.38, "dominance": 0.02}
+    late_sad = _v3_reading(
+        [
+            (0.0, 3.0, steady_sc, steady_d),
+            (3.2, 6.2, steady_sc, steady_d),
+            (
+                6.5,
+                8.5,
+                _v3_dist(sad=0.46, angry=0.10, fearful=0.05, disgust=0.02, neutral=0.22, calm=0.10),
+                {"valence": -0.34, "arousal": -0.60, "dominance": -0.05},
+            ),
+        ]
+    )
+    assert adapter.update(emotion=late_sad, grounded=True) == "supportive"
+
+    # Leaving supportive requires two consecutive steady turns (hysteresis), and steady never enters direct.
+    steady_turn = _v3_reading([(0.0, 2.5, steady_sc, steady_d)])
+    assert adapter.update(emotion=steady_turn, grounded=True) == "supportive"
+    assert adapter.update(emotion=steady_turn, grounded=True) == "neutral"
+    assert adapter.update(emotion=steady_turn, grounded=True) == "neutral"
