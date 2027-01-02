@@ -278,6 +278,7 @@
     const active = view;
     if (!active) return false;
     if (!active.failed && !active.show) return true;
+    const token = translationToken;
     const translated = active.show && active.translations.get(claim);
     const subtitle = translated
       ? [claim.statement, "", I18n.t("translatedLabel"), translated].join("\n")
@@ -287,7 +288,7 @@
       options: [{ id: "confirm", label: I18n.t("confirm"), description: I18n.t("originalNotice") }],
       cancelLabel: I18n.t("cancel"),
     });
-    return active === view && choice === "confirm";
+    return active === view && token === translationToken && choice === "confirm";
   }
 
   function defer(options) {
@@ -585,6 +586,7 @@
         await onDone?.("snooze", reflection);
       }),
       makeBtn("reflectionMakesSense", "confirm", async () => {
+        const deferConfirm = Boolean(claim && (view?.show || view?.failed));
         if (claim && !await approve(claim)) {
           bar.querySelectorAll("button").forEach((b) => { b.disabled = false; });
           return;
@@ -594,7 +596,7 @@
         const version = {};
         if (reflection.statement_snapshot) version.expected_statement = reflection.statement_snapshot;
         if (claim?.last_seen) version.expected_last_seen = claim.last_seen;
-        if (claim && (view?.show || view?.failed)) {
+        if (deferConfirm) {
           defer({
             message: I18n.t("changePending"),
             undoLabel: I18n.t("undo"),

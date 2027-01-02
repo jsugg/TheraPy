@@ -1752,7 +1752,7 @@ let workspaceFromMore = false;
 
 function setWorkspaceVisible(open, visit = true) {
   workspace.hidden = !open;
-  if (!open) MemorySurface.clearTranslations();
+  if (!open) MemorySurface.invalidateTranslations();
   document.documentElement.classList.toggle("memory-open", open);
   if (open) {
     window.Sessions?.close();
@@ -8903,6 +8903,16 @@ async function confirmSheet(title, description, label) {
 }
 
 const pendingClaimMutations = new Map();
+const claimEditors = new WeakMap();
+
+function claimSelector(kind, claimId) {
+  return `#memory-panel-memories [data-claim-kind="${kind}"][data-claim-id="${CSS.escape(String(claimId))}"]`;
+}
+
+function graphClaim(kind, claimId) {
+  const claims = kind === "node" ? graphPayload.nodes : graphPayload.edges;
+  return claims.find(claim => claim.id === claimId);
+}
 
 function markPendingClaim(item, pending) {
   item.inert = true;
@@ -8912,15 +8922,13 @@ function markPendingClaim(item, pending) {
 
 function syncPendingClaimDom(kind, claimId) {
   const pending = pendingClaimMutations.get(`${kind}:${claimId}`);
-  const selector = `#memory-panel-memories [data-claim-kind="${kind}"][data-claim-id="${CSS.escape(String(claimId))}"]`;
-  for (const item of document.querySelectorAll(selector)) {
+  for (const item of document.querySelectorAll(claimSelector(kind, claimId))) {
     if (pending) {
       markPendingClaim(item, pending);
       continue;
     }
     if (item.dataset.pendingAction === "edit") {
-      const claims = kind === "node" ? graphPayload.nodes : graphPayload.edges;
-      const current = claims.find(claim => claim.id === claimId);
+      const current = graphClaim(kind, claimId);
       if (current) item.querySelector(".claim-statement").textContent = MemorySurface.statement(current);
     }
     item.inert = false;
@@ -8934,10 +8942,13 @@ function deferClaimMutation(kind, claim, action, body = {}, restore = null, dupl
   const pending = { action, statement: action === "edit" ? body.statement : null };
   pendingClaimMutations.set(key, pending);
   syncPendingClaimDom(kind, claim.id);
-  const undo = () => {
+  const releasePending = () => {
     if (pendingClaimMutations.get(key) !== pending) return;
     pendingClaimMutations.delete(key);
     syncPendingClaimDom(kind, claim.id);
+  };
+  const undo = () => {
+    releasePending();
     restore?.();
   };
   const plural = kind === "node" ? "nodes" : "edges";
@@ -8952,17 +8963,21 @@ function deferClaimMutation(kind, claim, action, body = {}, restore = null, dupl
     onUndo: undo,
     onConflict: () => loadWorkspace(),
     onExpire: async () => {
-      await api(`/api/graph/${plural}/${claim.id}${suffix}`, {
-        method: action === "edit" ? "PATCH" : action === "delete" ? "DELETE" : "POST",
-        headers, body: JSON.stringify({ ...body, ...version }),
-      });
-      if (pendingClaimMutations.get(key) !== pending) return;
-      pendingClaimMutations.delete(key);
-      await loadWorkspace();
-      syncPendingClaimDom(kind, claim.id);
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(new DOMException("Request timed out", "TimeoutError")), 15000);
+      try {
+        await api(`/api/graph/${plural}/${claim.id}${suffix}`, {
+          method: action === "edit" ? "PATCH" : action === "delete" ? "DELETE" : "POST",
+          headers, body: JSON.stringify({ ...body, ...version }), signal: controller.signal,
+        }).finally(() => window.clearTimeout(timer));
+        if (pendingClaimMutations.get(key) === pending) await loadWorkspace(false, null, releasePending);
+      } finally {
+        releasePending();
+      }
     },
     onError: (error) => {
       undo();
+      if (error.name === "AbortError" || error.name === "TimeoutError") void loadWorkspace();
       if (error.code === "duplicate_claim" && duplicate) return duplicate();
       if (action !== "delete") return Toast.reportFailure(error);
       console.error("[memory forget failed]", error);
@@ -9063,7 +9078,7 @@ function renderClaim(claim, kind, nodeNames) {
       detail.removeAttribute("aria-busy");
     }
   };
-  const editClaim = async () => {
+  const editClaim = ({ initialValue, noticeKey = "saveEditHint" } = {}) => {
     if (isPending() || item.querySelector(".claim-inline-editor")) return;
     const editor = document.createElement("div");
     editor.className = "claim-inline-editor";
@@ -9071,7 +9086,7 @@ function renderClaim(claim, kind, nodeNames) {
     input.maxLength = 2000;
     input.rows = 3;
     const initial = statement.textContent;
-    input.value = initial;
+    input.value = initialValue ?? initial;
     input.dataset.i18nAria = "correctStatement";
     input.setAttribute("aria-label", I18n.t("correctStatement"));
     const controls = document.createElement("div");
@@ -9089,22 +9104,23 @@ function renderClaim(claim, kind, nodeNames) {
       const account = window.TherapyAccountGate?.accountId;
       const locale = I18n.locale();
       deferClaimMutation(kind, claim, "edit", { statement: value }, null, () => {
-        if (!item.isConnected || !MemorySurface.current(kind, claim) || I18n.locale() !== locale
-            || account !== window.TherapyAccountGate?.accountId || detail.querySelector("textarea")) return;
-        editor.querySelector("p").replaceWith(memoryText("p", "duplicateClaim"));
-        detail.replaceChildren(editor);
-        detail.hidden = false;
-        item.setAttribute("aria-expanded", "true");
-        input.focus();
+        if (I18n.locale() !== locale || account !== window.TherapyAccountGate?.accountId) return;
+        const current = graphClaim(kind, claim.id);
+        if (!current || !MemorySurface.current(kind, current) || current.statement !== claim.statement
+            || current.last_seen !== claim.last_seen) return;
+        const liveItem = item.isConnected ? item : document.querySelector(claimSelector(kind, claim.id));
+        if (!liveItem || liveItem.querySelector("textarea")) return;
+        claimEditors.get(liveItem)?.({ initialValue: value, noticeKey: "duplicateClaim" });
       });
     }, "primary");
     controls.append(save, cancel);
-    editor.append(memoryText("p", "saveEditHint", "meta"), input, controls);
+    editor.append(memoryText("p", noticeKey, "meta"), input, controls);
     detail.hidden = false;
     item.setAttribute("aria-expanded", "true");
     detail.replaceChildren(editor);
     input.focus();
   };
+  claimEditors.set(item, editClaim);
   const deleteClaim = async () => {
     if (isPending()) return;
     const confirmed = await confirmSheet(
@@ -9124,7 +9140,7 @@ function renderClaim(claim, kind, nodeNames) {
       cancelLabel: I18n.t("cancel"),
     });
     if (choice === "audit") await expandClaim();
-    if (choice === "edit") await editClaim();
+    if (choice === "edit") editClaim();
     if (choice === "delete") await deleteClaim();
   });
   more.dataset.i18nAria = "more";
@@ -10243,7 +10259,7 @@ document.addEventListener("therapy:account-changed", () => {
 
 const workspaceTries = Reconnect.patience();
 
-async function loadWorkspace(opening = false, previous = null) {
+async function loadWorkspace(opening = false, previous = null, onGraph = null) {
   workspaceLoaded = false;
   if (!canReadWorkspace()) return;
   lastAccountId = window.TherapyAccountGate?.accountId;
@@ -10271,6 +10287,7 @@ async function loadWorkspace(opening = false, previous = null) {
       if (!current()) return;
       graphPayload = payload;
       MemorySurface.setClaims(payload, api, drawGraph, claimRelationship, opening === true);
+      onGraph?.();
       renderMemoryStat(graphPayload);
       renderGraphList(graphPayload); drawGraph(graphPayload);
       renderInsights(graphPayload.pending_insights || []);

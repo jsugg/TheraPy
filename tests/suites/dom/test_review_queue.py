@@ -632,3 +632,82 @@ def test_save_during_graph_refresh_and_after_failure(app: AppHarness) -> None:
     _confirm(second).click()
     with page.expect_request("**/api/graph/nodes/8/review"):
         app.fast_forward(5)
+
+
+@pytest.mark.fake_clock
+def test_reopened_queue_stays_locked_until_graph_arrives(app: AppHarness) -> None:
+    page = app.page
+    _stub(app, nodes=[_claim("7")])
+    _open_memories(app)
+    _expand_queue(app)
+    expect(page.locator("#model-nodes")).not_to_have_attribute("aria-busy", "true")
+    app.hang("/api/graph")
+    app.hang("/api/research")
+    path = "/api/graph/nodes/7/confirm"
+    app.api[path] = {"ok": True}
+    queue = page.locator(_QUEUE_LIST)
+    _confirm(queue).click()
+    with page.expect_request(lambda r: r.url.split("?")[0].endswith("/api/graph")):
+        app.fast_forward(5)
+    page.locator(_QUEUE_BUTTON).click()
+    _expand_queue(app)
+    expect(queue.locator("article")).to_have_js_property("inert", True, timeout=1500)
+    _confirm(queue).evaluate("button => button.click()")
+    _stub(app, nodes=[_claim("7", statement="Updated proposal")])
+    app.answer_held("/api/graph", app.api["/api/graph"])
+    expect(queue.locator(".claim-statement")).to_have_text("Updated proposal")
+    expect(queue.locator("article")).to_have_js_property("inert", False)
+    expect(page.locator("#model-nodes")).to_have_attribute("aria-busy", "true")
+    app.answer_held("/api/research", app.api["/api/research"])
+    page.wait_for_function("() => !Toast.hasPendingAction()", timeout=2000)
+
+
+@pytest.mark.fake_clock
+def test_rebuilt_duplicate_edit_restores_a_live_draft(app: AppHarness) -> None:
+    page = app.page
+    first, _ = _observations(app, 320)
+    path = "/api/graph/nodes/7"
+    app.hang(path)
+    first.locator(".claim-more").click()
+    page.locator('.sheet.show .opt[data-id="edit"]').click()
+    first.locator("textarea").fill("Other wording")
+    first.locator('.claim-inline-editor button[data-i18n="save"]').click()
+    with page.expect_request("**" + path):
+        app.fast_forward(5)
+    page.evaluate("() => loadWorkspace()")
+    expect(first.locator(".claim-statement")).to_have_text("Other wording")
+    app.held[path].pop().fulfill(status=409, json={"code": "duplicate_claim", "detail": "Duplicate"})
+    expect(first.locator("textarea")).to_have_value("Other wording", timeout=1500)
+    expect(first.locator("textarea")).to_be_focused()
+    expect(first).to_contain_text("already exists")
+    expect(first.locator(".claim-statement")).to_have_text("Feels lighter after 7.")
+    first.locator("textarea").fill("New wording")
+    first.locator('.claim-inline-editor button[data-i18n="save"]').click()
+    expect(first.locator(".claim-statement")).to_have_text("New wording")
+    page.locator(".toast .undo").click()
+
+
+@pytest.mark.fake_clock
+def test_stalled_review_times_out_and_refreshes_the_rebuilt_card(app: AppHarness) -> None:
+    page = app.page
+    first, _ = _observations(app, 390)
+    path = "/api/graph/nodes/7/review"
+    app.hang(path)
+    _confirm(first).click()
+    with page.expect_request("**" + path):
+        app.fast_forward(5)
+    page.evaluate("() => loadWorkspace()")
+    expect(first).to_have_js_property("inert", True)
+    _stub(app, nodes=[_claim("7", status="observation", statement="Reconciled")])
+    with page.expect_response(lambda r: r.url.split("?")[0].endswith("/api/graph"), timeout=2000):
+        app.fast_forward(15)
+    expect(page.locator(".toast.show")).to_contain_text(_t(app, "I18n.t('requestFailed')"))
+    expect(first.locator(".claim-statement")).to_have_text("Reconciled")
+    expect(first).to_have_js_property("inert", False)
+    app.hung.discard(path)
+    _confirm(first).click()
+    with page.expect_request("**" + path) as retry:
+        app.fast_forward(5)
+    assert retry.value.post_data_json == {
+        "decision": "save", "statement": "Reconciled", "expected_last_seen": _claim("7")["last_seen"],
+    }
