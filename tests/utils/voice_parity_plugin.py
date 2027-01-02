@@ -8,7 +8,7 @@ import pytest
 _REQUIRED = {
     "tests/suites/e2e/test_voice_production_parity_e2e.py::"
     f"test_authenticated_real_transport_voice_parity[{stream}-{engine}]"
-    for stream in ("0", "1")
+    for stream in ("0", "1", "1-hands-free", "1-drop-manual", "1-drop-hands-free", "1-lost-ack")
     for engine in ("chromium", "webkit")
 }
 

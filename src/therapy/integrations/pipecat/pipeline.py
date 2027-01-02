@@ -29401,6 +29401,7 @@ async def run_bot(
                 resumed_transcript,
                 persona,
                 voice_intakes=voice_intakes,
+                first_turn_stream=reports is not None and not session_persisted,
             )
             await worker.queue_frames(
                 [OutputTransportMessageUrgentFrame(message=state)]

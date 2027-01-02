@@ -2,6 +2,13 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2027-01-02 · The first voice reply waited for a batch transcript
+
+A fresh hands-free conversation on staging took 3.86 seconds from speech end to audible reply. The browser waited for a stored conversation before streaming, so transcription added 894 ms after recording ended.
+
+- `test_authenticated_real_transport_voice_parity` checks the first microphone frames before release, the saved WAV against the stream, and delivery with streaming disabled. Start hands-free and hold-to-talk in separate fresh conversations and check for one answer each.
+- `test_the_worker_recalls_scribes_live_words_only_for_the_stored_audio` checks transcript reuse and trimmed audio. Verify the actual `live_stt` delivery record, persona and first voiced frame on staging. A negotiated socket alone does not prove transcription ran during speech.
+
 ## 2027-01-02 · Extraction retried a long transcript without caching it
 
 In production, nine attempts across three runs hit the 1,500-token output limit. Each resent 31k–35k uncached input tokens. The extraction budget now defaults to 4,000 tokens and respects route overrides.

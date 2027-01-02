@@ -68,9 +68,10 @@ async def _service(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncGene
             await process.wait()
 
 
+@pytest.mark.parametrize("first_turn", [False, True], ids=["plain", "first-turn"])
 @pytest.mark.parametrize("trim", [False, True], ids=["whole", "trimmed"])
 def test_the_worker_recalls_scribes_live_words_only_for_the_stored_audio(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trim: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trim: bool, first_turn: bool,
 ) -> None:
     from therapy.inference import client as client_module
     from therapy.memory import MemoryStore
@@ -82,7 +83,10 @@ def test_the_worker_recalls_scribes_live_words_only_for_the_stored_audio(
     end = len(pcm) // 2 - (RATE // 2 if trim else 0)
     stored = pcm[: end * 2]
     store = MemoryStore(tmp_path)
-    hub = stream_ingest.IngestHub(stream_ingest.StoreAcceptor(lambda: store, lambda _: None))
+    def binding(requested: str) -> tuple[str, int] | None:
+        return ("nico", 47) if first_turn and requested == session else None
+
+    hub = stream_ingest.IngestHub(stream_ingest.StoreAcceptor(lambda: store, lambda _: None, first_turn=binding))
     monkeypatch.setattr(app_module, "voice_stream_hub", hub)
     monkeypatch.setattr(app_module, "_store", lambda: store)
     monkeypatch.setattr(app_module, "_voice_gateway", None)
@@ -95,12 +99,13 @@ def test_the_worker_recalls_scribes_live_words_only_for_the_stored_audio(
         try:
             with serve(app_module.app) as running:
                 client = await Client.open(running.url)
-                await client.begin(turn_id, session)
+                await client.begin(turn_id, session, existing=first_turn, capture_mode="hands_free")
                 for first, chunk in frames(pcm):
                     await client.frame(0, first, chunk)
                     await asyncio.sleep(0.005)
                 assert server.connections, "Scribe heard nothing while spoken"
                 assert server.connections[0].chunks, "Scribe heard nothing while spoken"
+                assert not store.has_session(session)
                 ack = await client.end(turn_id, 0, end, ws_sha256(stored))
                 assert ack["status"] == "accepted", ack
                 await client.ws.close()
@@ -141,6 +146,10 @@ def test_the_worker_recalls_scribes_live_words_only_for_the_stored_audio(
     intake = store.voice_intake(turn_id)
     assert intake is not None
     assert intake.pcm == stored
+    assert intake.hands_free
+    if first_turn:
+        assert store.session_persona(session) == "nico"
+        assert store.session_lease(session) == 47
     [connection] = server.connections
     if trim:
         assert heard is None

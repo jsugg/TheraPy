@@ -11,6 +11,8 @@ from playwright._impl._driver import compute_driver_executable
 _HELD_RECONNECT = "a manual hold replayed on a replacement peer while still held stays live"
 _REQUIRED_CASES = (
     _HELD_RECONNECT,
+    "first hands_free turn streams before release and waits for durable acceptance",
+    "first manual turn streams before release and waits for durable acceptance",
     "rejected/incomplete on an awaiting-empty POST closure releases the slot for the next turn",
     "same-lease retry after incomplete PCM and 503 fallback recovers both turns byte-exact",
     "a released draft waits for the same conversation's streaming receipt",
@@ -49,7 +51,7 @@ def _run_pre_push() -> None:
 def test_ordered_dispatch_preserves_capture_mode_on_voice_upload() -> None:
     from tests.utils.node_contract import check_node_tests
 
-    check_node_tests(_RUNNER, 32, required=_REQUIRED_CASES, cwd=_RUNNER.parents[3], timeout=120)
+    check_node_tests(_RUNNER, 34, required=_REQUIRED_CASES, cwd=_RUNNER.parents[3], timeout=120)
 
 
 if __name__ == "__main__":

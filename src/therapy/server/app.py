@@ -4048,8 +4048,8 @@ async def deliver_voice_turn(
     a channel's `audio_turn` is: one row per `turn_id`, the same audio again is a
     duplicate, and the conversation's owner, or a recovery job, answers it.
 
-    `existing` is the live page's upload: it takes only a conversation already stored,
-    since the first turn of a new one is stored by its pipeline with its persona.
+    An `existing` POST requires a stored conversation. The data channel and the
+    negotiated first-turn stream can also supply a new conversation's persona.
     `capture_mode` (`hands_free` or `manual`) says whether it may be a part of a message.
     """
     from therapy.inference.client import fence_fallback_transcript
@@ -4296,9 +4296,18 @@ def _wake_stream_intake_owner(session_id: str) -> None:
         gateway.wake_intake_owner(SessionId(session_id), AccountId(_gateway_account()))
 
 
+def _first_turn_binding(session_id: str) -> tuple[str | None, int] | None:
+    from therapy.voice.workers.dispatcher import WorkerDispatcher
+
+    gateway = _voice_gateway
+    if isinstance(gateway, WorkerDispatcher):
+        return gateway.first_turn_binding(session_id, account_id=_gateway_account())
+    return None
+
+
 _stream_acceptor = stream_ingest.StoreAcceptor(
     lambda: _store(), _wake_stream_intake_owner, lambda: _destructive_freeze.held,
-    writer=_destructive_freeze.writer,
+    writer=_destructive_freeze.writer, first_turn=_first_turn_binding,
 )
 async def _check_stream_pause(pcm: bytes) -> tuple[bool, float]:
     return await _predict_voice_pause(pcm, compand=True)
@@ -4597,7 +4606,7 @@ def delete_session(
             )
             gateway = _voice_gateway
             if isinstance(gateway, ForgetsSessions):
-                from_thread.run_sync(gateway.forget_sessions, (session_id,))
+                from_thread.run_sync(partial(gateway.forget_sessions, (session_id,), account_id=_gateway_account()))
         reported: str | None = mode
         token = finish if finish is not None else store.session_delete_pending(session_id)
         if token is not None:

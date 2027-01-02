@@ -120,7 +120,7 @@ const streamCapture = {
   build: "therapy-shell-test",
 };
 
-async function streaming({stored = true, postAccepted = false, pauseCheck = false} = {}) {
+async function streaming({stored = true, firstTurn = false, mode = "hands_free", postAccepted = false, pauseCheck = false} = {}) {
   const {VoiceStreamTransport} = await import("../../../src/therapy/server/static/capture-v62/voice-stream-transport.js");
   const {pcmDigest} = await import("../../../src/therapy/server/static/capture-v62/capture-pcm.js");
   const sent = [];
@@ -138,12 +138,12 @@ async function streaming({stored = true, postAccepted = false, pauseCheck = fals
   dispatch.join({v62: [], legacy: []});
   dispatch.setPeer(dc);
   dispatch.allowPosts(dc.lease);
-  dispatch.allowStream(dc.lease, streamCaps, stored);
+  dispatch.allowStream(dc.lease, firstTurn ? [...streamCaps, "voice_stream_v2_first_turn"] : streamCaps, stored);
   socket.onopen();
   const say = msg => socket.onmessage({data: JSON.stringify(msg)});
   say({type: "hello", version: 1, capabilities: pauseCheck ? [...streamCaps, "voice_stream_v2_pause_check"] : streamCaps});
   const pcm = Int16Array.from({length: 3300}, (_, i) => i - 1400);
-  const staged = {...streamRoute, id: "turn", rate: 16000, pcm, digest: await pcmDigest(pcm), captureMode: "hands_free"};
+  const staged = {...streamRoute, id: "turn", rate: 16000, pcm, digest: await pcmDigest(pcm), captureMode: mode};
   dispatch.reserve(staged);
   const active = dispatch.provisional(staged.id, streamCapture);
   const release = async () => {
@@ -173,6 +173,31 @@ test("WS audio leaves the DataChannel opening until durable acceptance, then end
     assert.equal(h.states.at(-1).type, "accepted");
   } finally { h.stop(); }
 });
+
+for (const mode of ["hands_free", "manual"]) {
+  test(`first ${mode} turn streams before release and waits for durable acceptance`, async () => {
+    const h = await streaming({stored: false, firstTurn: true, mode});
+    try {
+      assert.equal(h.active, true);
+      const begin = h.sent[1];
+      assert.equal(begin.live, true);
+      assert.equal(begin.existing, true);
+      assert.equal(begin.capture_mode, mode);
+      h.say({type: "turn_progress", turn_id: h.staged.id, acked_samples: 0});
+      assert.equal(h.dispatch.streamPcm(h.staged.id, h.staged.pcm.subarray(0, 1600)), true);
+      assert.deepEqual(h.sent.map(x => x.type ?? "pcm"), ["hello", "turn_begin", "pcm"]);
+      await h.release();
+      assert.equal(h.sent.at(-1).sha256, h.staged.digest);
+      assert.deepEqual(h.dc.sent.map(x => x.phase), ["begin"]);
+      h.say({type: "audio_turn_ack", turn_id: h.staged.id, status: "accepted",
+        acceptance: "durable_audio", session_id: streamRoute.session});
+      assert.deepEqual(h.dc.sent.map(x => x.phase), ["begin", "end"]);
+      assert.equal(h.dc.sent.at(-1).posted, true);
+      assert.deepEqual(h.postCalls, []);
+      assert.equal(h.states.at(-1).type, "accepted");
+    } finally { h.stop(); }
+  });
+}
 
 test("Turn 1 on an unstored conversation follows existing POST 404 then DataChannel", async () => {
   const h = await streaming({stored: false});

@@ -1934,6 +1934,8 @@ def test_outbox_requires_the_order_and_blocked_draft_regressions() -> None:
 def test_pre_push_requires_each_named_voice_regression() -> None:
     cases = (
         "a manual hold replayed on a replacement peer while still held stays live",
+        "first hands_free turn streams before release and waits for durable acceptance",
+        "first manual turn streams before release and waits for durable acceptance",
         "rejected/incomplete on an awaiting-empty POST closure releases the slot for the next turn",
         "same-lease retry after incomplete PCM and 503 fallback recovers both turns byte-exact",
         "a released draft waits for the same conversation's streaming receipt",
@@ -1962,15 +1964,15 @@ def test_pre_push_requires_each_named_voice_regression() -> None:
                 runpy.run_path(str(runner), run_name="__main__")
         full = runpy.run_path(str(runner))["test_ordered_dispatch_preserves_capture_mode_on_voice_upload"]
         run.return_value.stderr = ""
-        lines = passed[:4] + [f"ok {i} - other {i}\n" for i in range(5, 33)]
-        report = "".join(lines) + "# pass 32\n# skipped 0\n# todo 0\n"
+        lines = passed[:6] + [f"ok {i} - other {i}\n" for i in range(7, 35)]
+        report = "".join(lines) + "# pass 34\n# skipped 0\n# todo 0\n"
         for invalid in (
-            "".join(passed[:4]) + "# pass 4\n# skipped 0\n# todo 0\n",
-            *(report.replace(case, "replacement") for case in cases[:4]),
-            report.replace(lines[-1], "").replace("# pass 32", "# pass 31"),
+            "".join(passed[:6]) + "# pass 6\n# skipped 0\n# todo 0\n",
+            *(report.replace(case, "replacement") for case in cases[:6]),
+            report.replace(lines[-1], "").replace("# pass 34", "# pass 33"),
             report.replace("# skipped 0", "# skipped 1"),
             report.replace("# todo 0", "# todo 1"),
-            report.replace("other 32", "ordered-dispatch.test.mjs"),
+            report.replace("other 34", "ordered-dispatch.test.mjs"),
         ):
             run.return_value.stdout = invalid
             with pytest.raises(AssertionError):
