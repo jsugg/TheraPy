@@ -21,3 +21,11 @@ def test_every_session_state_names_the_transport(monkeypatch: pytest.MonkeyPatch
         "voice_turn_upload_v1",
         "voice_segment_upload_v1",
     ]
+
+
+def test_first_turn_streaming_requires_a_bound_worker_and_enabled_transport(monkeypatch: pytest.MonkeyPatch) -> None:
+    for enabled in (True, False):
+        monkeypatch.setenv(stream_ingest.ENABLED_ENV, str(int(enabled)))
+        for bound in (True, False):
+            state = session_state_message("a" * 32, False, [], first_turn_stream=bound)
+            assert ("voice_stream_v2_first_turn" in state["capabilities"]) == (enabled and bound)

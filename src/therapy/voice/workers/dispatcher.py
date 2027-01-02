@@ -1108,6 +1108,16 @@ class WorkerDispatcher:
             return None
         return EphemeralSession(bound.persona)
 
+    def first_turn_binding(self, session_id: str, *, account_id: str) -> tuple[str | None, int] | None:
+        """Only a committed owner can supply the persona and lease for the first recording."""
+        session = self.ephemeral_session(session_id, account_id=account_id)
+        if session is None:
+            return None
+        slot = self._state.live_slot(AccountId(account_id), SessionId(session_id))
+        if slot is None or slot.committed_lease_g is None:
+            return None
+        return session.persona, slot.committed_lease_g
+
     def forget_sessions(self, session_ids: Iterable[str] | None = None) -> None:
         """Drop what the store no longer says: a deletion's ids, or all after a
         restore or an erase. On the loop (R11)."""

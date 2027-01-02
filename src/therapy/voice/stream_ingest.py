@@ -298,9 +298,11 @@ class StoreAcceptor:
         frozen: Callable[[], bool] = lambda: False,
         *,
         writer: Callable[[], AbstractContextManager[bool]] | None = None,
+        first_turn: Callable[[str], tuple[str | None, int] | None] | None = None,
     ) -> None:
         self._store = store
         self._wake = wake
+        self._first_turn = first_turn
         self._writer = writer or (lambda: contextlib.nullcontext(not frozen()))
 
     def admit_onset(
@@ -313,7 +315,10 @@ class StoreAcceptor:
                 raise BlockingIOError("Data write freeze")
             return record_capture_onset(self._store(), session_id, turn_id, epoch, onset_mono_ms)
 
-    def _accept(self, session_id: str, turn_id: str, pcm: bytes, record: Message) -> Message:
+    def _accept(
+        self, session_id: str, turn_id: str, pcm: bytes, record: Message,
+        binding: tuple[str | None, int] | None,
+    ) -> Message:
         from therapy.memory.store import SessionDeletedError, VoiceIntakeCapacityError
 
         try:
@@ -330,11 +335,12 @@ class StoreAcceptor:
                         return audio_turn_ack(turn_id, "rejected", "stale")
                 if store.session_deleted(session_id):
                     return audio_turn_ack(turn_id, "rejected", "conversation_deleted")
-                if existing and not store.has_session(session_id):
+                if existing and binding is None and not store.has_session(session_id):
                     return audio_turn_ack(turn_id, "rejected", "session_not_stored")
                 provenance = json.dumps(record, separators=(",", ":"))
                 intake = store.accept_voice_intake(
                     session_id, turn_id, pcm, RATE,
+                    persona=binding[0] if binding else None, lease_g=binding[1] if binding else 0,
                     capture_mode=capture_mode if isinstance(capture_mode, str) else None,
                 )
                 if intake.session_id == session_id:
@@ -350,7 +356,9 @@ class StoreAcceptor:
         return durable_ack(turn_id, intake.session_id)
 
     async def accept(self, session_id: str, turn_id: str, pcm: bytes, record: Message) -> Message:
-        ack = await asyncio.to_thread(self._accept, session_id, turn_id, pcm, record)
+        # Dispatcher bindings belong to the event loop. The store checks generation and deletion at commit.
+        binding = self._first_turn(session_id) if self._first_turn and record.get("existing") else None
+        ack = await asyncio.to_thread(self._accept, session_id, turn_id, pcm, record, binding)
         if ack["status"] == "accepted":
             self._wake(session_id)
         return ack

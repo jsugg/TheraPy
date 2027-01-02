@@ -266,7 +266,8 @@ export class OrderedDispatch {
 
   allowStream(lease, capabilities, stored) {
     if (this.#peer?.lease !== lease || !this.#stream) return;
-    if (stored) this.#peer = {...this.#peer, stored: true};
+    this.#peer = {...this.#peer, stored: stored || this.#peer.stored,
+      firstTurnStream: Array.isArray(capabilities) && capabilities.includes("voice_stream_v2_first_turn")};
     this.#stream.negotiate(capabilities);
   }
 
@@ -278,7 +279,8 @@ export class OrderedDispatch {
     const row = this.#rows.get(id);
     return Boolean(this.#automatic && row && !row.streamActive && !row.streamExcluded
       && !(row.intent?.segmentCount > 0)
-      && this.#stream?.ready && this.#peer?.stored && this.#canStartPcm(row));
+      && this.#stream?.ready && (this.#peer?.stored || this.#peer?.firstTurnStream)
+      && this.#canStartPcm(row));
   }
 
   provisional(id, capture, stop) {

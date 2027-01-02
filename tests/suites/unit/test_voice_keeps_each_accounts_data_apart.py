@@ -259,6 +259,33 @@ def test_an_unstored_conversation_is_resumable_only_by_its_own_account() -> None
     asyncio.run(scenario())
 
 
+def test_first_voice_stream_needs_the_live_owners_committed_lease() -> None:
+    from therapy.voice.workers.dispatcher import (
+        _BoundSession,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    async def scenario() -> None:
+        main = _dispatcher()
+        state = main._state  # pyright: ignore[reportPrivateUsage]
+        state.worker_warm(WorkerIndex(1), Incarnation("worker"))
+        slot = _answered(state, OWNER, "first-peer")
+        session = SessionId("a" * 32)
+        state.session_bound(slot, session)
+        bound = main._bound  # pyright: ignore[reportPrivateUsage]
+        bound[session] = _BoundSession(account=OWNER, persona="nico", persisted=False)
+        state.peer_connected(slot, v=2)
+        state.built(slot, g=1, v=3, lease_g=47)
+        assert main.first_turn_binding(session, account_id=OWNER) is None
+        state.committed(slot, v=4)
+        assert main.first_turn_binding(session, account_id="member") is None
+        assert main.first_turn_binding(session, account_id=OWNER) == ("nico", 47)
+        state.retired(slot, now=1)
+        assert main.first_turn_binding(session, account_id=OWNER) is None
+        await main.close()
+
+    asyncio.run(scenario())
+
+
 # -- Pushes ------------------------------------------------------------------
 
 

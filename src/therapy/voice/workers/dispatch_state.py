@@ -157,6 +157,7 @@ class Slot:
     g: int | None = None
     #: Set while a `commit` is outstanding: a finalizer's lease is the store's (R17).
     pending_lease_g: int | None = None
+    committed_lease_g: int | None = None
     cancel: CancelProgress | None = None
     #: RESERVED behind another slot's outstanding `commit`: the worker has no trace.
     negotiate_held: bool = False
@@ -764,6 +765,7 @@ class DispatchState:
             if slot is None or slot.pending_lease_g is None:
                 return ()
             state = slot.state
+            lease_g = slot.pending_lease_g
             slot = replace(slot, pending_lease_g=None)
             self._slots[slot_id] = slot
             if state is not SlotState.COMMITTING:
@@ -786,7 +788,9 @@ class DispatchState:
                 ),
                 None,
             )
-            self._slots[slot_id] = replace(slot, state=SlotState.LIVE, v=max(slot.v, v))
+            self._slots[slot_id] = replace(
+                slot, state=SlotState.LIVE, v=max(slot.v, v), committed_lease_g=lease_g
+            )
             ledger.current_attempt = None
             if slot.session is not None:
                 ledger.owners[slot.session] = slot_id

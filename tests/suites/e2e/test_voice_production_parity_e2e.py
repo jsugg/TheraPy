@@ -319,10 +319,7 @@ class _ParitySession:
         # Mute spoken reply playback so consecutive test turns do not barge into TTS audio.
         page.locator("#speaker").click()
         page.wait_for_function("() => speakerOverride === false", timeout=10_000)
-        # Connect the unstored conversation first so Turn 1 deterministically exercises the
-        # live `existing=1 -> 404 -> DataChannel PCM fallback` path across both engines,
-        # and ensure the microphone capture graph is warm before Turn 1 starts so cold-start
-        # AudioContext / worklet warmup cannot turn Turn 1 into a `late_source` draft.
+        # Warm the microphone while the conversation still has no stored turns.
         page.evaluate(
             "() => document.dispatchEvent(new CustomEvent('therapy:session-new'))"
         )
@@ -361,7 +358,7 @@ class _ParitySession:
         self.page.locator("#focus-exit").click()
         expect(self.page.locator("#focus-mode")).to_be_hidden(timeout=10_000)
 
-    def say(self, phrase: str) -> None:
+    def say(self, phrase: str, *, live_frames: dict[stream_wire.TurnKey, bytearray] | None = None) -> None:
         self.wait_not_speaking()
         # Linux Playwright WPE WebKit crashes WPEWebProcess on synthetic mouse.up() after
         # setPointerCapture(); narrow the Space workaround to Linux so macOS WebKit keeps pointer hold.
@@ -383,6 +380,8 @@ class _ParitySession:
         self.tick(300)
         self.play_phrase(phrase)
         self.tick(400)
+        if live_frames is not None:
+            assert live_frames, "No microphone frames reached the socket before release"
         if use_keyboard:
             self.page.keyboard.up(" ")
         else:
@@ -552,7 +551,7 @@ def _assert_ws_stream_turn(
     expected_sha256: str,
     expected_capture_mode: str,
     ws_sent_text: list[stream_wire.Message],
-    ws_sent_binary: set[stream_wire.TurnKey],
+    ws_sent_binary: dict[stream_wire.TurnKey, bytearray],
     ws_recv_text: list[stream_wire.Message],
     dc_turns: dict[str, dict[str, Any]],
 ) -> None:
@@ -613,11 +612,16 @@ def _launch_parity_browser(kind: BrowserType) -> Browser:
 
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
-@pytest.mark.parametrize("stream", ["0", "1"])
+@pytest.mark.parametrize(("stream", "first_mode"), [
+    pytest.param("0", "manual", id="0"),
+    pytest.param("1", "manual", id="1"),
+    pytest.param("1", "hands_free", id="1-hands-free"),
+])
 def test_authenticated_real_transport_voice_parity(
     playwright: Playwright,
     engine: str,
     stream: str,
+    first_mode: str,
 ) -> None:
     """Verify authenticated HTTPS/WSS/WebRTC + HTTP/WS/DC delivery including hands-free -> manual handoff."""
     with ExitStack() as cleanup:
@@ -664,7 +668,7 @@ def test_authenticated_real_transport_voice_parity(
         http_posts: list[dict[str, object]] = []
         ws_stream_urls: list[str] = []
         ws_sent_text: list[stream_wire.Message] = []
-        ws_sent_binary: set[stream_wire.TurnKey] = set()
+        ws_sent_binary: dict[stream_wire.TurnKey, bytearray] = {}
         ws_slots: dict[tuple[WebSocket, int], stream_wire.TurnKey] = {}
         ws_recv_text: list[stream_wire.Message] = []
         ws_errors: list[str] = []
@@ -702,7 +706,7 @@ def test_authenticated_real_transport_voice_parity(
                     if isinstance(payload, bytes):
                         frame = stream_wire.decode_binary(payload)
                         if (owner := ws_slots.get((ws, frame.slot))) is not None:
-                            ws_sent_binary.add(owner)
+                            ws_sent_binary.setdefault(owner, bytearray()).extend(frame.pcm)
                     else:
                         decoded = stream_wire.decode_text(payload)
                         if decoded is not None:
@@ -758,12 +762,18 @@ def test_authenticated_real_transport_voice_parity(
             page, server, origin, invited_as=f"parity-{engine}-{stream}", engine=engine
         )
 
-        # Turn 1 (unstored session, manual): existing=1 -> 404 -> same-opening DataChannel fallback.
-        session.say("before")
+        if first_mode == "hands_free":
+            session.enter_hands_free()
+            session.play_phrase("before")
+            assert ws_sent_binary
+            assert not any(msg["type"] == "turn_end" for msg in ws_sent_text)
+        else:
+            session.say("before", live_frames=ws_sent_binary if stream == "1" else None)
         session.wait_answered("before")
 
         # Turn 2 (stored session, hands-free via real Silero VAD) -> Turn 3 (manual hold).
-        session.enter_hands_free()
+        if first_mode != "hands_free":
+            session.enter_hands_free()
         if stream == "0":
             # Hold Turn 2's hands-free POST in flight while switching to manual hold for Turn 3,
             # proving Turn 3 queues behind Turn 2 and preserves its own distinct PCM on 503 -> DC fallback.
@@ -908,34 +918,33 @@ def test_authenticated_real_transport_voice_parity(
         dc_turns = session.dc_turns()
         dc_acks = session.dc_acks()
 
-        # Turn 1 (both V2=0 and V2=1): unstored manual existing=1 -> 404 -> DataChannel PCM fallback.
         turn_1, turn_2, turn_3 = turn_ids
         turn_1_posts = [p for p in http_posts if p["turn_id"] == turn_1]
-        assert any(
-            p["status"] == 404
-            and p["session_id"] == only_session_id
-            and p["existing"] == "1"
-            and p["capture_mode"] == "manual"
-            and p["body_sha256"] == intake_sha_by_turn[turn_1]
-            for p in turn_1_posts
-        ), (engine, stream, turn_1, http_posts)
-        assert not any(p["status"] == 202 for p in turn_1_posts), (
-            engine,
-            stream,
-            turn_1_posts,
-        )
-        _assert_dc_pcm_fallback(
-            turn_1,
-            only_session_id,
-            intake_sha_by_turn[turn_1],
-            "manual",
-            dc_turns,
-            dc_acks,
-        )
-
         turn_2_posts = [p for p in http_posts if p["turn_id"] == turn_2]
         turn_3_posts = [p for p in http_posts if p["turn_id"] == turn_3]
         if stream == "0":
+            assert any(
+                p["status"] == 404
+                and p["session_id"] == only_session_id
+                and p["existing"] == "1"
+                and p["capture_mode"] == "manual"
+                and p["body_sha256"] == intake_sha_by_turn[turn_1]
+                for p in turn_1_posts
+            ), (engine, stream, turn_1, http_posts)
+            assert not any(p["status"] == 202 for p in turn_1_posts), (
+                engine,
+                stream,
+                turn_1_posts,
+            )
+            _assert_dc_pcm_fallback(
+                turn_1,
+                only_session_id,
+                intake_sha_by_turn[turn_1],
+                "manual",
+                dc_turns,
+                dc_acks,
+            )
+
             assert ws_stream_urls == [], (engine, ws_stream_urls)
             assert any(
                 p["status"] == 202
@@ -980,6 +989,15 @@ def test_authenticated_real_transport_voice_parity(
                 engine,
                 "expected /api/voice/stream WebSocket under V2=1",
             )
+            assert turn_1_posts == [], (engine, turn_1_posts)
+            _assert_ws_stream_turn(
+                turn_1, only_session_id, intake_sha_by_turn[turn_1], first_mode,
+                ws_sent_text, ws_sent_binary, ws_recv_text, dc_turns,
+            )
+            # Scribe can reuse only the complete, untrimmed recording.
+            wire_pcm = ws_sent_binary[only_session_id, turn_1]
+            assert hashlib.sha256(wire_pcm).hexdigest() == intake_sha_by_turn[turn_1]
+            assert store.session_lease(only_session_id) > 0
             assert turn_2_posts == [], (
                 engine,
                 "V2=1 hands-free turn must use WS",
