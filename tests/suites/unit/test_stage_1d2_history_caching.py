@@ -174,7 +174,6 @@ def reset_env(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_policy_completion_injects_admitted_model_before_stage_1d2_when_route_is_none(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("THERAPY_ANTHROPIC_HISTORY_CACHE", "1")
     captured: list[dict[str, Any]] = []
 
     async def handle(_transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
@@ -408,7 +407,6 @@ def test_history_tail_skips_empty_text_and_trailing_thinking_blocks(
 def test_native_pipecat_lifts_stable_recent_and_handles_multiturn_interrupted_and_tool_scenarios(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("THERAPY_ANTHROPIC_HISTORY_CACHE", "1")
     sent: list[dict[str, Any]] = []
     responses: list[httpx.Response] = []
 
@@ -539,7 +537,6 @@ def test_signed_thought_adapter_preserves_stable_multiturn_and_cleans_interrupte
 def test_signed_thought_adapter_search_followup_400_retry_failover_non_adaptive_and_zdr(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("THERAPY_ANTHROPIC_HISTORY_CACHE", "1")
     sent: list[dict[str, Any]] = []
     responses: list[httpx.Response] = []
 
@@ -809,7 +806,6 @@ def test_policy_completion_route_none_tool_followup_preserves_stable_recent_and_
 def test_typed_care_responder_caches_stable_recent_and_history_across_turns(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("THERAPY_ANTHROPIC_HISTORY_CACHE", "1")
     captured: list[dict[str, Any]] = []
 
     async def handle(_transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
@@ -897,10 +893,11 @@ def test_native_pipecat_claude_4_handles_recent_hoist_without_trailing_system_ro
     assert all(m["role"] != "system" for m in sent[0]["messages"])
 
 
+@pytest.mark.parametrize("off", ["0", " False ", "OFF", "no"])
 def test_stage_1d2_disabled_flag_is_hermetic_and_does_not_mutate_input_payload(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, off: str,
 ) -> None:
-    monkeypatch.setenv("THERAPY_ANTHROPIC_HISTORY_CACHE", "0")
+    monkeypatch.setenv("THERAPY_ANTHROPIC_HISTORY_CACHE", off)
     payload: dict[str, object] = {
         "model": _MODEL,
         "system": [
@@ -940,9 +937,8 @@ def test_stage_1d2_disabled_flag_is_hermetic_and_does_not_mutate_input_payload(
     ],
 )
 def test_stage_1d2_excludes_sonnet_5_and_other_unsupported_models_on_turn_1_and_turn_2(
-    monkeypatch: pytest.MonkeyPatch, excluded_model: str,
+    excluded_model: str,
 ) -> None:
-    monkeypatch.setenv("THERAPY_ANTHROPIC_HISTORY_CACHE", "1")
     route = _route("standard", model=excluded_model)
     for conv in ([dict(_U1)], [dict(_U1), dict(_A1), dict(_U2)]):
         payload: dict[str, object] = {

@@ -214,8 +214,9 @@ def _native_requests(route: LLMRoute | None, *params: dict[str, object]) -> list
 
 @pytest.mark.parametrize("retention", ["standard", "zero_retention_cache_approved", "zero_retention", "local_only", None])
 def test_care_and_native_gate_caching_by_retention(
-    wire_requests: list[dict[str, Any]], retention: RetentionPolicy | None,
+    wire_requests: list[dict[str, Any]], retention: RetentionPolicy | None, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("THERAPY_ANTHROPIC_HISTORY_CACHE", "0")
     route = _route(retention)
     conversation = [*_HISTORY, _USER]
     messages = [{"role": "system", "content": _BASE}, *conversation]
@@ -263,6 +264,7 @@ def _guarded_messages(about: str, continuation: str, emotion: str, *, anthropic:
 def test_stage_one_caches_identical_base_across_guarded_care_turns(
     monkeypatch: pytest.MonkeyPatch, wire_requests: list[dict[str, Any]],
 ) -> None:
+    monkeypatch.setenv("THERAPY_ANTHROPIC_HISTORY_CACHE", "0")
     for number in (1, 2):
         about = f"About this person, version {number}"
         continuation = continuation_prompt_note(f"Already said {number}", language="pt")
@@ -390,6 +392,8 @@ def test_native_service_resolves_search_before_binding_thoughts() -> None:
                 {"type": "text", "text": _BASE, "cache_control": _CACHE},
                 {"type": "text", "text": "Current note"},
             ]
+            assert requests[1]["system"] == requests[0]["system"]
+            assert requests[1]["messages"][1]["content"][-1]["cache_control"] == _CACHE
             assert requests[0]["tools"] == [SEARCH_TOOL]
             assert requests[1]["tools"] == [SEARCH_TOOL]
             assert any(block["type"] == "thinking" for block in requests[1]["messages"][1]["content"])
@@ -609,8 +613,9 @@ def test_native_kill_switch_preserves_original_pipecat_prompt_layout(
 
 
 def test_typed_care_anthropic_request_keeps_stable_base_separate_from_dynamic_context(
-    wire_requests: list[dict[str, Any]],
+    wire_requests: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("THERAPY_ANTHROPIC_HISTORY_CACHE", "0")
     from therapy.dialogue.responder import (
         _AnthropicResponder,  # pyright: ignore[reportPrivateUsage]
     )
@@ -638,3 +643,17 @@ def test_typed_care_anthropic_request_keeps_stable_base_separate_from_dynamic_co
     assert "cache_control" not in first_sys[1]
     assert "Profile B" in second_sys[1]["text"]
     assert "Memory B" in second_sys[1]["text"]
+
+
+def test_retry_transcript_shares_the_four_breakpoint_budget() -> None:
+    from therapy.dialogue.anthropic_cache import anthropic_request_with_cache
+
+    payload = {"system": _BASE, "messages": [_USER], "tools": [{**SEARCH_TOOL, "cache_control": _CACHE}] * 4}
+    request = anthropic_request_with_cache(payload, _route("standard"), cache_user=True)
+    assert _cache_count(request) == 4
+    assert _cache_count(request["system"]) == 1
+    assert _cache_count(request["messages"]) == 1
+    assert _cache_count(request["tools"]) == 2
+    assert _cache_count(payload["tools"]) == 4
+    assert _cache_count(payload["messages"]) == 0
+    assert _cache_count(anthropic_request_with_cache(payload, _route("zero_retention"), cache_user=True)) == 0

@@ -218,6 +218,7 @@ from pipecat.utils.tracing.service_decorators import (
 
 from therapy import extensions, llm_defaults
 from therapy.dialogue.anthropic_cache import (
+    anthropic_history_cache_enabled,
     anthropic_prompt_cache_allowed,
     anthropic_request_with_cache,
     anthropic_system_text,
@@ -274,6 +275,7 @@ from therapy.dialogue.policy import (
     resume_note,
 )
 from therapy.dialogue.policy_completion import ask_until_it_answers
+from therapy.dialogue.provider_cache import chat_request_with_cache
 from therapy.dialogue.publication import reserve_display
 from therapy.dialogue.reply_framing import AnswerFraming
 from therapy.dialogue.reply_warmth import ollama_endpoint
@@ -20839,6 +20841,12 @@ def _hosted_free_reply_service() -> type[OpenRouterLLMService]:
         class OpenRouterLLMService(Pipecat):
             asked_again: Callable[[], None] | None = None
 
+            def build_chat_completion_params(
+                self, params_from_context: OpenAILLMInvocationParams,
+            ) -> dict[str, object]:
+                params = super().build_chat_completion_params(params_from_context)
+                return chat_request_with_cache(str(self._client.base_url), params, None)
+
             async def get_chat_completions(self, context: LLMContext) -> AsyncStream[ChatCompletionChunk]:
                 ask = super().get_chat_completions
                 stream = await ask_until_it_answers(lambda: ask(context), failed=self.asked_again)
@@ -20954,7 +20962,9 @@ def _route_for_provider(
     return authorize
 
 
-def _streaming_route_service(route: LLMRoute, account_id: str | None) -> FrameProcessor:
+def _streaming_route_service(
+    route: LLMRoute, account_id: str | None, *, direct: bool = False,
+) -> FrameProcessor:
     from pipecat.services.openai.llm import OpenAILLMService
 
     if route.provider == "ollama":
@@ -21011,6 +21021,15 @@ def _streaming_route_service(route: LLMRoute, account_id: str | None) -> FramePr
             )
 
         asked_again: Callable[[], None] | None = None
+
+        def build_chat_completion_params(
+            self, params_from_context: OpenAILLMInvocationParams,
+        ) -> dict[str, object]:
+            params = cast(
+                "dict[str, object]",
+                super().build_chat_completion_params(params_from_context),  # pyright: ignore[reportUnknownMemberType]
+            )
+            return chat_request_with_cache(self._base_url, params, None if direct else self._active_route)
 
         async def get_chat_completions(self, context: LLMContext) -> AsyncStream[ChatCompletionChunk]:
             ask = super().get_chat_completions
@@ -21325,6 +21344,8 @@ class _ThoughtTrackingAdapter(Protocol):
         self, system: object, tools: object, messages: Sequence[Mapping[str, object]],
     ) -> list[dict[str, object]]: ...
 
+    def prior_thought_matches(self, params: Mapping[str, object]) -> bool: ...
+
     def consume_drop_block(self) -> bool: ...
 
 
@@ -21364,6 +21385,19 @@ def _signed_thought_adapter() -> type[AnthropicLLMAdapter]:
 
         def set_prompt_cache_enabled(self, enabled: bool) -> None:
             self._prompt_cache_enabled = enabled
+
+        def prior_thought_matches(self, params: Mapping[str, object]) -> bool:
+            system = params.get("system")
+            if not isinstance(system, list):
+                return False
+            blocks = cast("list[object]", system)
+            messages = cast("Sequence[Mapping[str, object]]", params.get("messages") or [])
+            if len(blocks) < 2 or len(messages) < 2 or messages[-1].get("role") != "user":
+                return False
+            for signature in _message_thinking_signatures(messages[-2:-1]):
+                if binding := self._thought_bindings.get(signature):
+                    return binding[0] == _anthropic_prefix_fingerprint(blocks, params.get("tools"), messages[:-2])
+            return False
 
         def consume_drop_block(self) -> bool:
             needed = self._needs_drop_block
@@ -21538,7 +21572,7 @@ def _signed_thought_adapter() -> type[AnthropicLLMAdapter]:
                 leading_system.append(text)
             tail_messages: list[LLMContextMessage] = list(messages[len(leading_system):])
             if (
-                os.getenv("THERAPY_ANTHROPIC_HISTORY_CACHE") == "1"
+                anthropic_history_cache_enabled()
                 and not system_instruction
                 and leading_system
                 and tail_messages
@@ -21737,7 +21771,10 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
                         if isinstance(raw_messages, list)
                         else params
                     )
-                    active_params = anthropic_request_with_cache(prepared_params, self._active_route)
+                    active_params = anthropic_request_with_cache(
+                        prepared_params, self._active_route,
+                        preserve_system=adapter.prior_thought_matches(prepared_params),
+                    )
                     thinking_cfg = active_params.get("thinking")
                     is_adaptive = (
                         isinstance(thinking_cfg, dict)
@@ -21941,7 +21978,7 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
         return _streaming_route_service(LLMRoute(
             "openai_compatible", model or "gpt-4o-mini", api_key=llm_key(provider),
             base_url=os.getenv("OPENAI_BASE_URL"), credential_ref=default_credential_ref("llm"),
-        ), account_id)
+        ), account_id, direct=True)
     if provider == "ollama":
         from pipecat.services.ollama.llm import OLLamaLLMService
 

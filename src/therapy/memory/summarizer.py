@@ -11,12 +11,14 @@ import asyncio
 import logging
 import os
 from collections.abc import Callable, Mapping, Sequence
-from typing import Protocol
+from typing import Protocol, cast
 
 import httpx
 
 from therapy import extensions, llm_defaults
+from therapy.dialogue.anthropic_cache import anthropic_request_with_cache
 from therapy.dialogue.dispatch import ProviderNotAdmitted
+from therapy.dialogue.provider_cache import chat_request_with_cache
 from therapy.dialogue.reply_framing import answer_body
 from therapy.extensions import (
     InferenceRouteUnavailable,
@@ -224,6 +226,7 @@ async def complete(
     turn_id: int | None = None,
     account_id: str | None = None,
     before_dispatch: Callable[[], None] | None = None,
+    cache_user: bool = False,
 ) -> str:
     """One non-streaming completion against the configured provider.
 
@@ -260,6 +263,7 @@ async def complete(
                 model=model,
                 base_url=base_url,
                 max_tokens=max_tokens,
+                cache_user=cache_user,
                 operation=operation,
                 session_id=session_id,
                 turn_id=turn_id,
@@ -282,6 +286,7 @@ async def _dispatch(
     turn_id: int | None,
     account_id: str | None = None,
     before_dispatch: Callable[[], None] | None = None,
+    cache_user: bool = False,
 ) -> str:
     """Resolve the provider, open the journal attempt, and make the call."""
     from therapy.dialogue.dispatch import (
@@ -362,7 +367,7 @@ async def _dispatch(
         ):
             return await _complete_routed(
                 system, user, provider=provider, base_url=base_url, max_tokens=max_tokens,
-                route=route, options=ollama_options,
+                route=route, options=ollama_options, cache_user=cache_user,
             )
 
     if os.environ.get("THERAPY_TEST_MODE") == "1":
@@ -402,12 +407,12 @@ async def _dispatch(
             with llm_request_scope(account_id, "background", before_send=before_dispatch):
                 return await _complete_routed(
                     system, user, provider=provider, base_url=base_url, max_tokens=max_tokens,
-                    route=route, options=ollama_options, handle=handle,
+                    route=route, options=ollama_options, cache_user=cache_user, handle=handle,
                 )
         if provider == "anthropic":
             return await _complete_anthropic(
                 system, user, resolved_model, max_tokens, handle, base_url=base_url, account_id=account_id,
-                before_dispatch=before_dispatch,
+                before_dispatch=before_dispatch, cache_user=cache_user,
             )
         assert base_url is not None  # both non-anthropic branches set it above
         return await _complete_openai_style(
@@ -425,6 +430,7 @@ async def _dispatch(
 async def _complete_routed(
     system: str, user: str, *, provider: str, base_url: str | None, max_tokens: int,
     route: LLMRoute | None, options: dict[str, JsonValue], handle: AttemptHandle | None = None,
+    cache_user: bool = False,
 ) -> str:
     from therapy.dialogue.llm_transport import current_request_scope
     from therapy.dialogue.policy_completion import (
@@ -451,7 +457,7 @@ async def _complete_routed(
                     check_completion_policy(endpoint, active_route, api_key=key)
                     completion = await messages_with_metadata(
                         endpoint, system, [{"role": "user", "content": user}], max_tokens=max_tokens,
-                        route=active_route, api_key=key,
+                        route=active_route, api_key=key, cache_user=cache_user,
                     )
                 else:
                     assert base_url is not None
@@ -517,8 +523,10 @@ async def _complete_anthropic(
     base_url: str | None,
     account_id: str | None = None,
     before_dispatch: Callable[[], None] | None = None,
+    cache_user: bool = False,
 ) -> str:
     from anthropic import DEFAULT_TIMEOUT, APIError, APITimeoutError, AsyncAnthropic
+    from anthropic.types.message_create_params import MessageCreateParamsNonStreaming
 
     from therapy.dialogue.llm_transport import denial_from_exception
     from therapy.dialogue.policy_completion import (
@@ -557,9 +565,12 @@ async def _complete_anthropic(
                 if before_dispatch is not None:
                     await asyncio.to_thread(before_dispatch)
                 try:
+                    request = anthropic_request_with_cache({
+                        "model": model, "max_tokens": max_tokens, "system": system,
+                        "messages": [{"role": "user", "content": user}],
+                    }, None, cache_user=cache_user)
                     raw = await sdk.messages.with_raw_response.create(
-                        model=model, max_tokens=max_tokens, system=system,
-                        messages=[{"role": "user", "content": user}],
+                        **cast(MessageCreateParamsNonStreaming, request)
                     )
                     break
                 except APIError as exc:
@@ -673,7 +684,7 @@ async def _complete_openai_style(
             headers = {"Authorization": f"Bearer {key}"}
         async with instrumented_async_client(provider, timeout=120.0) as client:
             url = f"{base_url.rstrip('/')}/chat/completions"
-            payload = {
+            payload: dict[str, object] = {
                 "model": model,
                 "messages": [
                     {"role": "system", "content": system},
@@ -695,7 +706,7 @@ async def _complete_openai_style(
                     await post_ollama_completion(client, url, payload, before_retry=before_send)
                 )
             else:
-                response = await client.post(url, json=payload, headers=headers)
+                response = await client.post(url, json=chat_request_with_cache(url, payload, None), headers=headers)
         response.raise_for_status()
     except httpx.HTTPStatusError as exc:
         status = exc.response.status_code

@@ -34,6 +34,7 @@ from therapy.dialogue.llm_transport import (
     post_completion,
     record_stream_usage,
 )
+from therapy.dialogue.provider_cache import chat_request_with_cache
 from therapy.extensions import (
     InferenceRouteUnavailable,
     LLMRoute,
@@ -298,6 +299,8 @@ def _prepare_metadata_request(
         ):
             raise InferenceRouteUnavailable("credential_unavailable")
     body = {**payload, "model": identity.resolved_model_revision}
+    if "system" not in body:
+        body = chat_request_with_cache(endpoint, body, route)
     dispatch = active_reply_dispatch.get()
     if identity.gateway_pinned:
         tag = identity.pinned_backend
@@ -1128,6 +1131,7 @@ async def messages_with_metadata(
     max_tokens: int,
     route: LLMRoute | None = None,
     api_key: str | None = None,
+    cache_user: bool = False,
 ) -> str:
     def completion(response: httpx.Response) -> str:
         return "".join(
@@ -1155,7 +1159,8 @@ async def messages_with_metadata(
     search = active_memory_search.get()
     if search is None:
         return await _post_with_metadata(
-            endpoint, anthropic_request_with_cache(payload, route), completion, headers=headers, route=route,
+            endpoint, anthropic_request_with_cache(payload, route, cache_user=cache_user),
+            completion, headers=headers, route=route,
         )
     payload = offering_search(payload)
     for searches in range(1, MAX_SEARCHES + 2):
@@ -1165,7 +1170,7 @@ async def messages_with_metadata(
             into.extend(response.json()["content"])
             return completion(response)
 
-        request = anthropic_request_with_cache(payload, route)
+        request = anthropic_request_with_cache(payload, route, cache_user=cache_user)
         text = await _post_with_metadata(endpoint, request, read, headers=headers, route=route)
         follow_up = await after_searching(
             request, [block for block in content if block["type"] != "text"],

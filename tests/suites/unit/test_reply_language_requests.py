@@ -93,7 +93,11 @@ def test_each_text_request_carries_only_its_selected_reply_language(
         request = requests[-1]
         messages = cast(list[Message], request["messages"])
         system = _system_text(request, provider, messages)
-        if provider != "anthropic":
+        if provider == "anthropic":
+            assert messages[-1]["role"] == "system"
+            system += "\n\n" + messages[-1]["content"]
+            messages = messages[:-1]
+        else:
             messages = messages[1:]
         assert reply_language_reminder(language) in system
         assert plain_text_reply_note(language) in system
@@ -104,7 +108,12 @@ def test_each_text_request_carries_only_its_selected_reply_language(
             assert reply_language_reminder(other) not in system
         assert "Nico" in system
         assert memory in system
-        assert messages == [*before, {"role": "user", "content": text}]
+        expected: list[object] = [*before, {"role": "user", "content": text}]
+        if provider == "anthropic":
+            expected[-2] = {"role": "assistant", "content": [
+                {"type": "text", "text": before[-1]["content"], "cache_control": {"type": "ephemeral"}},
+            ]}
+        assert messages == expected
         assert history == before
         history.extend([
             {"role": "user", "content": text},

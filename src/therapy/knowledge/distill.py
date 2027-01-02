@@ -1027,6 +1027,7 @@ def _parse_judge_verdict(raw: str) -> bool:
     return _classify_judge_verdict(raw) == "yes"
 
 
+_cache_extraction_user = ContextVar("cache_extraction_user", default=False)
 _before_extraction: ContextVar[Callable[[], None] | None] = ContextVar(
     "before_extraction", default=None,
 )
@@ -1106,7 +1107,8 @@ async def extract_candidates(
             f"- {item}" for item in unique_observations
         )
     raw = await complete(
-        system, body, max_tokens=1_500, operation=InteractionOperation.DISTILL,
+        system, body, max_tokens=4_000, operation=InteractionOperation.DISTILL,
+        cache_user=_cache_extraction_user.get(),
         before_dispatch=_before_extraction.get(),
     )
     return parse_candidates(raw)
@@ -1211,6 +1213,7 @@ async def _extract_with_retry(
 ) -> list[ValidatedCandidate]:
     last_error: BaseException | None = None
     for attempt in range(MAX_EXTRACTION_ATTEMPTS):
+        token = _cache_extraction_user.set(attempt > 0)
         try:
             raw = await extractor(transcript, observations)
             selection = select_candidates(raw, turns, session_id)
@@ -1239,6 +1242,8 @@ async def _extract_with_retry(
         else:
             _record_attempt("success")
             return verified
+        finally:
+            _cache_extraction_user.reset(token)
         if attempt + 1 == MAX_EXTRACTION_ATTEMPTS:
             break
         delay = (0.05 * (2**attempt)) + random.uniform(0.0, 0.03)
