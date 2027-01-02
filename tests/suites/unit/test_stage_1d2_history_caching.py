@@ -1128,3 +1128,58 @@ def test_round_2_continuation_preserves_cache_control_when_summary_contains_it_i
     for bad_env in ("²", "٣٠٠٠", "9" * 5000):
         monkeypatch.setenv("THERAPY_RECENT_CONVERSATIONS_MAX_CHARS", bad_env)
         assert assembler._effective_recent_chars(local=False) == 8_000
+
+
+def test_signed_thought_survives_an_unsigned_intermediate_turn(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[dict[str, Any]] = []
+
+    async def handle(_transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return httpx.Response(
+            200, content=_ok_sse("Reply.", sig="first" if len(sent) == 1 else None),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+
+    async def run() -> None:
+        service = cast(Any, pipeline.make_llm_service(_route()))
+        messages: list[LLMContextMessage] = [
+            {"role": "system", "content": _BASE}, {"role": "system", "content": "Profile A"},
+        ]
+        try:
+            for idx, question in enumerate(("First", "Second", "Third")):
+                messages.append({"role": "user", "content": question})
+                params = service._get_llm_invocation_params(LLMContext(messages=list(messages)))
+                stream = await service._create_message_stream(
+                    service._client.beta.messages.create,
+                    {**params, "model": _MODEL, "max_tokens": 128, "stream": True, "thinking": {"type": "adaptive"}},
+                )
+                _ = [event async for event in cast("AsyncIterator[object]", stream)]
+                if idx == 0:
+                    messages.append(LLMSpecificMessage("anthropic", {"type": "thought", "text": "", "signature": "first"}))
+                messages.append({"role": "assistant", "content": "Reply."})
+        finally:
+            await service.cleanup()
+
+    asyncio.run(run())
+    assert len(sent) == 3
+    assert sent[0]["system"][1]["text"] == "Profile A"
+    for body in sent[1:]:
+        assert body["system"] == sent[0]["system"]
+        assert body["messages"][1]["content"][0] == {"type": "thinking", "thinking": "", "signature": "first"}
+        assert body["messages"][-1]["role"] == "user"
+        assert body["messages"][-2]["content"][-1]["cache_control"] == _CACHE
+    assert sent[2]["messages"][3]["content"] == [{"type": "text", "text": "Reply.", "cache_control": _CACHE}]
+
+
+def test_signed_prefix_retains_memory_header_when_only_recent_remains() -> None:
+    note = f"{MEMORY_MARKER}\n\n{RECENT_MARKER}\n1. Earlier session."
+    request = anthropic_request_with_cache({
+        "system": [{"type": "text", "text": _BASE}, {"type": "text", "text": note}],
+        "messages": [dict(_U1), dict(_A1), dict(_U2)],
+    }, _route(), preserve_system=True)
+    assert request["system"] == [
+        {"type": "text", "text": _BASE, "cache_control": _CACHE},
+        {"type": "text", "text": note},
+    ]

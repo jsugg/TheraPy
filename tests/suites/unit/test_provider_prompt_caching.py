@@ -14,6 +14,7 @@ from pipecat.processors.aggregators.llm_context import LLMContext, LLMContextMes
 
 from therapy import extensions
 from therapy.dialogue import llm_transport
+from therapy.dialogue.policy import continuation_prompt_note
 from therapy.dialogue.responder import (
     complete_policy_reply,
     make_text_responder,
@@ -130,23 +131,29 @@ def test_typed_prefix_stays_stable_across_clock_changes(
 ) -> None:
     monkeypatch.setenv("THERAPY_LLM", "openai_compatible")
     asyncio.run(_typed(route))
-    assert sent[0]["messages"][:-1] == sent[1]["messages"][:-1]
     for body, clock in zip(sent, ("10:11", "10:12"), strict=True):
         messages = body["messages"]
-        assert [m["role"] for m in messages] == ["system", "user", "assistant", "user", "system"]
-        assert f"It is now {clock}" in messages[-1]["content"]
-        assert f"Ana {clock}" in messages[-1]["content"]
-        assert messages[-2] == _MESSAGES[-1]
+        assert messages[-1] == _MESSAGES[-1]
+        assert messages[1:3] == _HISTORY
         prefix = messages[0]["content"]
         if route and route.provider == "openrouter":
             assert "prompt_cache_key" not in body
+            assert messages[1:] == _MESSAGES[1:]
+            assert prefix[0] == sent[0]["messages"][0]["content"][0]
             assert prefix[0]["cache_control"] == _CACHE
+            assert len(prefix) == 2
+            assert set(prefix[1]) == {"type", "text"}
+            assert prefix[1]["type"] == "text"
+            dynamic = prefix[1]["text"]
             prefix = prefix[0]["text"]
-            assert messages[2]["content"] == [{"type": "text", "text": "Hi", "cache_control": _CACHE}]
         else:
             assert re.fullmatch(r"therapy:[0-9a-f]{24}", body["prompt_cache_key"])
             assert body["prompt_cache_key"] == sent[0]["prompt_cache_key"]
-            assert messages[1:3] == _HISTORY
+            assert messages[:3] == sent[0]["messages"][:3]
+            assert [m["role"] for m in messages] == ["system", "user", "assistant", "system", "user"]
+            dynamic = messages[-2]["content"]
+        assert f"It is now {clock}" in dynamic
+        assert f"Ana {clock}" in dynamic
         assert RECENT_MARKER in prefix
         assert "Earlier conversation." in prefix
         assert "It is now" not in prefix
@@ -255,20 +262,20 @@ def test_direct_router_requires_cacheable_retention(
     assert all("cache_control" not in json.dumps(body) for body in sent)
 
 
-def test_router_history_breakpoint_precedes_current_voice_note(sent: list[dict[str, Any]]) -> None:
+@pytest.mark.parametrize("route", [_OPENAI, _ROUTER])
+def test_mid_conversation_voice_note_stays_in_place(sent: list[dict[str, Any]], route: LLMRoute) -> None:
     note = {"role": "system", "content": "Current voice note"}
     messages = [*_MESSAGES[:-1], note, _MESSAGES[-1]]
 
     async def run() -> None:
         try:
-            assert await complete_policy_reply(lambda: messages, _ROUTER) == "OK"
+            assert await complete_policy_reply(lambda: messages, route) == "OK"
         finally:
             await llm_transport.close_llm_clients()
 
     asyncio.run(run())
     wire = sent[0]["messages"]
-    assert wire[2]["content"] == [{"type": "text", "text": "Hi", "cache_control": _CACHE}]
-    assert wire[3:] == [_MESSAGES[-1], note]
+    assert wire[1:] == [*_HISTORY, note, _MESSAGES[-1]]
     assert messages == [*_MESSAGES[:-1], note, _MESSAGES[-1]]
 
 
@@ -282,3 +289,55 @@ def test_direct_ollama_never_gets_host_specific_options(
         assert "prompt_cache_key" not in body
         assert "Ana " in body["messages"][0]["content"]
         assert body["messages"][1:] == [*_HISTORY, _MESSAGES[-1]]
+
+
+@pytest.mark.parametrize("route", [_OPENAI, _ROUTER])
+def test_guarded_voice_continuation_preserves_prefix(route: LLMRoute, sent: list[dict[str, Any]]) -> None:
+    continuation = continuation_prompt_note("Already spoken.", language="en")
+    notes = [("Profile A", ""), ("Profile B", ""), ("Profile B", continuation)]
+
+    async def run() -> None:
+        service = cast(Any, pipeline.make_llm_service(route))
+        try:
+            for profile, cue in notes:
+                messages = pipeline._guarded_reply_messages(  # pyright: ignore[reportPrivateUsage]
+                    "Persona", list(_MESSAGES), about_person=profile, continuation_note=cue,
+                    separate_system_notes=pipeline._separate_system_notes(route),  # pyright: ignore[reportPrivateUsage]
+                )
+                context = LLMContext(messages=cast("list[LLMContextMessage]", messages))
+                stream = await service.get_chat_completions(context)
+                assert len([chunk async for chunk in stream]) == 1
+        finally:
+            await service.cleanup()
+
+    asyncio.run(run())
+    for body, (profile, cue) in zip(sent, notes, strict=True):
+        dynamic = "\n\n".join(filter(None, [profile, cue]))
+        messages = body["messages"]
+        if route.provider == "openrouter":
+            assert messages[0]["content"] == [
+                {"type": "text", "text": "Persona", "cache_control": _CACHE},
+                {"type": "text", "text": dynamic},
+            ]
+            assert messages[1:] == _MESSAGES[1:]
+        else:
+            assert messages == [*_MESSAGES[:-1], {"role": "system", "content": dynamic}, _MESSAGES[-1]]
+            assert body["prompt_cache_key"] == sent[0]["prompt_cache_key"]
+
+
+@pytest.mark.parametrize("route", [
+    _OPENAI, _ROUTER, replace(_ROUTER, model_revision="openai/gpt-4o"),
+    replace(_OPENAI, provider="ollama"), replace(_OPENAI, base_url="https://api.openai.com.invalid/v1"),
+    replace(_ROUTER, retention_policy="zero_retention"), replace(_OPENAI, retention_policy="zero_retention"),
+])
+def test_voice_separates_notes_only_for_eligible_routes(
+    route: LLMRoute, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    separate = pipeline._separate_system_notes  # pyright: ignore[reportPrivateUsage]
+    assert separate(route) == (route in (_OPENAI, _ROUTER))
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    assert not separate(route)
+    monkeypatch.delenv("THERAPY_TEST_MODE")
+    monkeypatch.setenv("THERAPY_OPENAI_PROMPT_CACHE", "0")
+    monkeypatch.setenv("THERAPY_ANTHROPIC_PROMPT_CACHE", "no")
+    assert not separate(route)

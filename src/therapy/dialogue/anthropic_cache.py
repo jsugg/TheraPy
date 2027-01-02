@@ -183,7 +183,7 @@ def anthropic_request_with_cache(
             and blocks[1].get("cache_control") is not None
             and not has_recent_clock_line(str(blocks[1]["text"]))
         )
-        if preserve_system and rolling is not None and volatile_dynamic.strip():
+        if preserve_system and rolling is not None and dynamic.strip():
             # Moving an unchanged leading note would invalidate the previous signed reply.
             request["system"] = [stable, {"type": "text", "text": dynamic}]
             required.append(rolling)

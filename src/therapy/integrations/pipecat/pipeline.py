@@ -275,7 +275,7 @@ from therapy.dialogue.policy import (
     resume_note,
 )
 from therapy.dialogue.policy_completion import ask_until_it_answers
-from therapy.dialogue.provider_cache import chat_request_with_cache
+from therapy.dialogue.provider_cache import chat_cache_provider, chat_request_with_cache
 from therapy.dialogue.publication import reserve_display
 from therapy.dialogue.reply_framing import AnswerFraming
 from therapy.dialogue.reply_warmth import ollama_endpoint
@@ -21144,11 +21144,20 @@ def _guarded_reply_messages(
     return [{"role": "system", "content": text} for text in system] + history[1:]
 
 
-def _uses_anthropic(route: LLMRoute | None) -> bool:
-    return (
-        os.environ.get("THERAPY_TEST_MODE") != "1"
-        and (route.provider if route else os.environ.get("THERAPY_LLM", "anthropic")) == "anthropic"
-    )
+def _separate_system_notes(route: LLMRoute | None) -> bool:
+    if os.environ.get("THERAPY_TEST_MODE") == "1":
+        return False
+    provider = route.provider if route else os.environ.get("THERAPY_LLM", "anthropic")
+    if provider == "anthropic":
+        return True
+    if provider == "openrouter":
+        base = (route.base_url if route else None) or "https://openrouter.ai/api/v1"
+    elif provider == "openai_compatible":
+        base = (route.base_url if route else os.getenv("OPENAI_BASE_URL")) or "https://api.openai.com/v1"
+    else:
+        return False
+    model = (route.model_revision or route.model) if route else os.getenv("THERAPY_LLM_MODEL", "")
+    return chat_cache_provider(base, model, route) is not None
 
 
 def _newest_user_text(messages: Sequence[object]) -> str:
@@ -21394,9 +21403,13 @@ def _signed_thought_adapter() -> type[AnthropicLLMAdapter]:
             messages = cast("Sequence[Mapping[str, object]]", params.get("messages") or [])
             if len(blocks) < 2 or len(messages) < 2 or messages[-1].get("role") != "user":
                 return False
-            for signature in _message_thinking_signatures(messages[-2:-1]):
-                if binding := self._thought_bindings.get(signature):
-                    return binding[0] == _anthropic_prefix_fingerprint(blocks, params.get("tools"), messages[:-2])
+            for idx in range(len(messages) - 2, -1, -1):
+                if messages[idx].get("role") != "assistant":
+                    continue
+                for signature in _message_thinking_signatures(messages[idx:idx + 1]):
+                    binding = self._thought_bindings.get(signature)
+                    if binding and binding[0] == _anthropic_prefix_fingerprint(blocks, params.get("tools"), messages[:idx]):
+                        return True
             return False
 
         def consume_drop_block(self) -> bool:
@@ -26796,7 +26809,7 @@ async def run_bot(
         request_messages = frame.context.get_messages()
         prompt = request_messages[0]
         if isinstance(prompt, dict) and prompt.get("role") == "system":
-            if _uses_anthropic(route):
+            if _separate_system_notes(route):
                 request_messages.insert(1, {"role": "system", "content": about_person})
             else:
                 request_messages[0] = {"role": "system", "content": f"{prompt.get('content')}\n\n{about_person}"}
@@ -26854,7 +26867,7 @@ async def run_bot(
             return _guarded_reply_messages(
                 prompt, history, about_person=about_person,
                 continuation_note=continuation_prompt_note(prefix, language=expected_language) if prefix else "",
-                separate_system_notes=_uses_anthropic(route),
+                separate_system_notes=_separate_system_notes(route),
             )
 
         async def complete_guarded(
