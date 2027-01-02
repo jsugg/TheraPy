@@ -156,9 +156,12 @@ async def _store_like_the_assistant_aggregator(
     context.add_message({"role": "assistant", "content": text})
 
 
+@pytest.mark.parametrize("history_cache", [True, False])
 def test_second_turn_replays_an_empty_signed_thinking_block(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, history_cache: bool,
 ) -> None:
+    if not history_cache:
+        monkeypatch.setenv("THERAPY_ANTHROPIC_HISTORY_CACHE", "0")
     service, requests, pushed = _service(monkeypatch, "claude-opus-5-5", "default")
     context = LLMContext(
         messages=[
@@ -198,7 +201,10 @@ def test_second_turn_replays_an_empty_signed_thinking_block(
             "role": "assistant",
             "content": [
                 {"type": "thinking", "thinking": "", "signature": SIGNATURE},
-                {"type": "text", "text": REPLY},
+                {
+                    "type": "text", "text": REPLY,
+                    **({"cache_control": {"type": "ephemeral"}} if history_cache else {}),
+                },
             ],
         },
         {"role": "user", "content": "Você ainda está aí?"},

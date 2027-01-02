@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, Final, Literal, cast
 
 if TYPE_CHECKING:
     from therapy.extensions import LLMRoute
@@ -38,9 +38,22 @@ def _model_supports_mid_conversation_system(model: str) -> bool:
     return (major, minor) >= _MID_CONVERSATION_SYSTEM_MIN_VERSION[family]
 
 
+def anthropic_history_cache_enabled() -> bool:
+    return os.getenv("THERAPY_ANTHROPIC_HISTORY_CACHE", "1").strip().lower() not in {"0", "false", "off", "no"}
+
+
+def anthropic_history_cache_supported(model: str) -> bool:
+    return anthropic_history_cache_enabled() and _model_supports_mid_conversation_system(model)
+
+
 def anthropic_prompt_cache_allowed(route: LLMRoute | None) -> bool:
-    """Whether prompt-cache markers are allowed for this request's retention policy."""
-    if os.getenv("THERAPY_ANTHROPIC_PROMPT_CACHE", "1").strip().lower() in {"0", "false", "off", "no"}:
+    return prompt_cache_allowed(route, "anthropic")
+
+
+def prompt_cache_allowed(route: LLMRoute | None, provider: Literal["anthropic", "openrouter", "openai"]) -> bool:
+    """OpenRouter Claude shares the Anthropic switch but requires explicit cacheable retention."""
+    switch = "THERAPY_OPENAI_PROMPT_CACHE" if provider == "openai" else "THERAPY_ANTHROPIC_PROMPT_CACHE"
+    if os.getenv(switch, "1").strip().lower() in {"0", "false", "off", "no"}:
         return False
     if route is not None:
         return route.retention_policy in _CACHEABLE_RETENTION
@@ -48,14 +61,13 @@ def anthropic_prompt_cache_allowed(route: LLMRoute | None) -> bool:
     from therapy.observability.capture_policy import active_metadata_capture
 
     identity = active_admitted_provider.get()
-    if identity is not None:
+    private = active_metadata_capture.get() is not None
+    if identity is not None and (identity.retention_policy is not None or private or provider != "openai"):
         return identity.retention_policy in _CACHEABLE_RETENTION
     env_retention = (os.getenv("THERAPY_LLM_RETENTION_POLICY") or "").strip()
-    if active_metadata_capture.get() is not None:
+    if private or env_retention:
         return env_retention in _CACHEABLE_RETENTION
-    if env_retention:
-        return env_retention in _CACHEABLE_RETENTION
-    return True
+    return provider != "openrouter"
 
 
 def _supports_mid_conversation_system(
@@ -101,7 +113,8 @@ def anthropic_system_text(system: object) -> object:
 
 
 def anthropic_request_with_cache(
-    payload: Mapping[str, object], route: LLMRoute | None,
+    payload: Mapping[str, object], route: LLMRoute | None, *,
+    cache_user: bool = False, preserve_system: bool = False,
 ) -> dict[str, object]:
     allowed = anthropic_prompt_cache_allowed(route)
     existing: list[dict[str, object]] = []
@@ -146,7 +159,7 @@ def anthropic_request_with_cache(
         required.append(stable)
         dynamic = "\n\n".join(str(block["text"]) for block in blocks[1:])
         request["system"] = [stable]
-        history_cache = os.getenv("THERAPY_ANTHROPIC_HISTORY_CACHE") == "1"
+        history_cache = anthropic_history_cache_enabled()
         ends_with_user = bool(messages) and _ends_with_user_turn(messages[-1])
         stable_recent, volatile_dynamic = (
             split_recent_conversations_block(dynamic) if history_cache and dynamic.strip() else (None, dynamic)
@@ -170,7 +183,11 @@ def anthropic_request_with_cache(
             and blocks[1].get("cache_control") is not None
             and not has_recent_clock_line(str(blocks[1]["text"]))
         )
-        if history_cache and stable_recent is not None and can_use_trailing_system and ends_with_user:
+        if preserve_system and rolling is not None and dynamic.strip():
+            # Moving an unchanged leading note would invalidate the previous signed reply.
+            request["system"] = [stable, {"type": "text", "text": dynamic}]
+            required.append(rolling)
+        elif history_cache and stable_recent is not None and can_use_trailing_system and ends_with_user:
             recent_block: dict[str, object] = {"type": "text", "text": stable_recent}
             request["system"] = [stable, recent_block]
             required.append(recent_block)
@@ -195,6 +212,10 @@ def anthropic_request_with_cache(
             request["system"] = [stable, {"type": "text", "text": dynamic}]
     elif blocks is not None:
         request["system"] = anthropic_system_text(system)
+
+    if allowed and cache_user and len(messages) == 1 and _ends_with_user_turn(messages[0]):
+        if (user := _history_tail(messages[0])) is not None:
+            required.append(user)
 
     # Reserve space for the stable prompt and history before keeping caller markers.
     remaining = MAX_CACHE_BREAKPOINTS - len(required) if allowed else 0

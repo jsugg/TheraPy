@@ -2,6 +2,14 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2027-01-02 · Extraction retried a long transcript without caching it
+
+In production, nine attempts across three runs hit the 1,500-token output limit. Each resent 31k–35k uncached input tokens. The extraction budget now defaults to 4,000 tokens and respects route overrides.
+
+- `test_distill_caches_transcript_only_on_retries` checks direct and routed requests. Review the output limit and confirm that only retries mark the transcript.
+- `test_voice_profile_edit_keeps_cached_persona` and `test_guarded_voice_continuation_preserves_prefix` check the serialized messages. Change a profile, continue a reply and verify the stable prefix, final user turn and absence of rolling markers behind changing OpenRouter notes.
+- `test_signed_thought_survives_an_unsigned_intermediate_turn` checks that the first signature still replays on turn three. Compare the leading system blocks across all three requests.
+
 ## 2027-01-02 · First spoken answer took 54.76 seconds
 
 Staging had loaded SmolLM3, but its first live request reused only 31 of 1,209 tokens. Reading the prompt again took 40.86 seconds. The model renders its reasoning mode before the persona, and warm-up and live requests chose different modes.

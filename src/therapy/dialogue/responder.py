@@ -14,9 +14,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from collections.abc import AsyncGenerator, Callable, Sequence
-from contextlib import aclosing
-from contextvars import ContextVar
+from collections.abc import AsyncGenerator, Callable, Generator, Sequence
+from contextlib import aclosing, contextmanager
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 import httpx
@@ -53,6 +52,7 @@ from therapy.dialogue.policy_completion import (
     stream_messages_with_metadata,
     stream_openai_sse_response,
 )
+from therapy.dialogue.provider_cache import chat_request_with_cache, typed_system_split
 from therapy.dialogue.reply_framing import AnswerFraming, answer_body
 from therapy.dialogue.styles import (
     DEFAULT_CONVERSATION_STYLE,
@@ -88,12 +88,16 @@ if TYPE_CHECKING:
 
 # One prior conversation turn as the chat APIs expect it: a role and its text.
 Message = dict[str, str]
-# Request-local `(joined, stable_base, dynamic_notes)` so `_AnthropicResponder.respond`
-# keeps a single system message at the `complete_messages` boundary while splitting
-# stable vs. dynamic blocks at the wire layer for prompt caching.
-_typed_system_split: ContextVar[tuple[str, str, str] | None] = ContextVar(
-    "typed_system_split", default=None,
-)
+
+
+@contextmanager
+def _typed_system(base: str, dynamic: str) -> Generator[str]:
+    joined = f"{base}\n\n{dynamic}" if dynamic else base
+    token = typed_system_split.set((joined, base, dynamic) if dynamic else None)
+    try:
+        yield joined
+    finally:
+        typed_system_split.reset(token)
 
 
 @runtime_checkable
@@ -274,15 +278,11 @@ class _AnthropicResponder:
         base, dynamic = system_sections(
             context, persona, language=language, style=style, history=history,
         )
-        joined = f"{base}\n\n{dynamic}" if dynamic else base
-        token = _typed_system_split.set((joined, base, dynamic) if dynamic else None)
-        try:
+        with _typed_system(base, dynamic) as joined:
             return await self.complete_messages([
                 {"role": "system", "content": joined},
                 *_conversation(history, text),
             ])
-        finally:
-            _typed_system_split.reset(token)
 
     async def complete_messages(self, messages: list[Message]) -> str:
         return answer_body(await self._complete(messages))
@@ -294,7 +294,7 @@ class _AnthropicResponder:
 
     async def _complete(self, messages: list[Message]) -> str:
         system = [message for message in messages if message["role"] == "system"]
-        split = _typed_system_split.get()
+        split = typed_system_split.get()
         if split is not None and len(system) == 1 and system[0]["content"] == split[0]:
             system = [
                 {"role": "system", "content": split[1]},
@@ -508,13 +508,14 @@ class _OpenAICompatibleResponder:
         persona: str | None = None,
         style: ConversationStyle = DEFAULT_CONVERSATION_STYLE,
     ) -> str:
-        return await self.complete_messages([
-            {
-                "role": "system",
-                "content": system_text(context, persona, language=language, style=style, history=history),
-            },
-            *_conversation(history, text),
-        ])
+        base, dynamic = system_sections(
+            context, persona, language=language, style=style, history=history,
+        )
+        with _typed_system(base, dynamic) as joined:
+            return await self.complete_messages([
+                {"role": "system", "content": joined},
+                *_conversation(history, text),
+            ])
 
     async def complete_messages(self, messages: list[Message]) -> str:
         return answer_body(await self._complete(messages))
@@ -553,6 +554,8 @@ class _OpenAICompatibleResponder:
         failure: ProviderRequestFailed | None = None
         response: httpx.Response | None = None
         try:
+            if not self._thinking_off:
+                payload = chat_request_with_cache(endpoint, payload, None)
             response = await post_completion(endpoint, payload, headers, route=None, ollama_compat=self._thinking_off)
         except httpx.HTTPStatusError as exc:
             failure = ProviderRequestFailed(exc.response.status_code)
@@ -608,6 +611,7 @@ class _OpenAICompatibleResponder:
                     active_route = alternate
         stream_payload = {**payload, "stream": True}
         if not self._thinking_off:
+            stream_payload = chat_request_with_cache(endpoint, stream_payload, None)
             stream_payload["stream_options"] = {"include_usage": True}
         try:
             async with open_completion_stream(

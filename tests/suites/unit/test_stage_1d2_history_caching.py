@@ -174,7 +174,6 @@ def reset_env(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_policy_completion_injects_admitted_model_before_stage_1d2_when_route_is_none(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("THERAPY_ANTHROPIC_HISTORY_CACHE", "1")
     captured: list[dict[str, Any]] = []
 
     async def handle(_transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
@@ -408,7 +407,6 @@ def test_history_tail_skips_empty_text_and_trailing_thinking_blocks(
 def test_native_pipecat_lifts_stable_recent_and_handles_multiturn_interrupted_and_tool_scenarios(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("THERAPY_ANTHROPIC_HISTORY_CACHE", "1")
     sent: list[dict[str, Any]] = []
     responses: list[httpx.Response] = []
 
@@ -539,7 +537,6 @@ def test_signed_thought_adapter_preserves_stable_multiturn_and_cleans_interrupte
 def test_signed_thought_adapter_search_followup_400_retry_failover_non_adaptive_and_zdr(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("THERAPY_ANTHROPIC_HISTORY_CACHE", "1")
     sent: list[dict[str, Any]] = []
     responses: list[httpx.Response] = []
 
@@ -809,7 +806,6 @@ def test_policy_completion_route_none_tool_followup_preserves_stable_recent_and_
 def test_typed_care_responder_caches_stable_recent_and_history_across_turns(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("THERAPY_ANTHROPIC_HISTORY_CACHE", "1")
     captured: list[dict[str, Any]] = []
 
     async def handle(_transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
@@ -897,10 +893,11 @@ def test_native_pipecat_claude_4_handles_recent_hoist_without_trailing_system_ro
     assert all(m["role"] != "system" for m in sent[0]["messages"])
 
 
+@pytest.mark.parametrize("off", ["0", " False ", "OFF", "no"])
 def test_stage_1d2_disabled_flag_is_hermetic_and_does_not_mutate_input_payload(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, off: str,
 ) -> None:
-    monkeypatch.setenv("THERAPY_ANTHROPIC_HISTORY_CACHE", "0")
+    monkeypatch.setenv("THERAPY_ANTHROPIC_HISTORY_CACHE", off)
     payload: dict[str, object] = {
         "model": _MODEL,
         "system": [
@@ -940,9 +937,8 @@ def test_stage_1d2_disabled_flag_is_hermetic_and_does_not_mutate_input_payload(
     ],
 )
 def test_stage_1d2_excludes_sonnet_5_and_other_unsupported_models_on_turn_1_and_turn_2(
-    monkeypatch: pytest.MonkeyPatch, excluded_model: str,
+    excluded_model: str,
 ) -> None:
-    monkeypatch.setenv("THERAPY_ANTHROPIC_HISTORY_CACHE", "1")
     route = _route("standard", model=excluded_model)
     for conv in ([dict(_U1)], [dict(_U1), dict(_A1), dict(_U2)]):
         payload: dict[str, object] = {
@@ -1132,3 +1128,58 @@ def test_round_2_continuation_preserves_cache_control_when_summary_contains_it_i
     for bad_env in ("²", "٣٠٠٠", "9" * 5000):
         monkeypatch.setenv("THERAPY_RECENT_CONVERSATIONS_MAX_CHARS", bad_env)
         assert assembler._effective_recent_chars(local=False) == 8_000
+
+
+def test_signed_thought_survives_an_unsigned_intermediate_turn(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[dict[str, Any]] = []
+
+    async def handle(_transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return httpx.Response(
+            200, content=_ok_sse("Reply.", sig="first" if len(sent) == 1 else None),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+
+    async def run() -> None:
+        service = cast(Any, pipeline.make_llm_service(_route()))
+        messages: list[LLMContextMessage] = [
+            {"role": "system", "content": _BASE}, {"role": "system", "content": "Profile A"},
+        ]
+        try:
+            for idx, question in enumerate(("First", "Second", "Third")):
+                messages.append({"role": "user", "content": question})
+                params = service._get_llm_invocation_params(LLMContext(messages=list(messages)))
+                stream = await service._create_message_stream(
+                    service._client.beta.messages.create,
+                    {**params, "model": _MODEL, "max_tokens": 128, "stream": True, "thinking": {"type": "adaptive"}},
+                )
+                _ = [event async for event in cast("AsyncIterator[object]", stream)]
+                if idx == 0:
+                    messages.append(LLMSpecificMessage("anthropic", {"type": "thought", "text": "", "signature": "first"}))
+                messages.append({"role": "assistant", "content": "Reply."})
+        finally:
+            await service.cleanup()
+
+    asyncio.run(run())
+    assert len(sent) == 3
+    assert sent[0]["system"][1]["text"] == "Profile A"
+    for body in sent[1:]:
+        assert body["system"] == sent[0]["system"]
+        assert body["messages"][1]["content"][0] == {"type": "thinking", "thinking": "", "signature": "first"}
+        assert body["messages"][-1]["role"] == "user"
+        assert body["messages"][-2]["content"][-1]["cache_control"] == _CACHE
+    assert sent[2]["messages"][3]["content"] == [{"type": "text", "text": "Reply.", "cache_control": _CACHE}]
+
+
+def test_signed_prefix_retains_memory_header_when_only_recent_remains() -> None:
+    note = f"{MEMORY_MARKER}\n\n{RECENT_MARKER}\n1. Earlier session."
+    request = anthropic_request_with_cache({
+        "system": [{"type": "text", "text": _BASE}, {"type": "text", "text": note}],
+        "messages": [dict(_U1), dict(_A1), dict(_U2)],
+    }, _route(), preserve_system=True)
+    assert request["system"] == [
+        {"type": "text", "text": _BASE, "cache_control": _CACHE},
+        {"type": "text", "text": note},
+    ]
