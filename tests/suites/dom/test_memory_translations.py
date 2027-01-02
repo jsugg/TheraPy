@@ -193,7 +193,7 @@ def test_translation_does_not_overwrite_a_claim_or_its_evidence(app: AppHarness)
     }
 
 
-@pytest.mark.parametrize("change", ["account", "language", "refresh"])
+@pytest.mark.parametrize("change", ["account", "language", "refresh", "pagehide"])
 def test_late_translation_cannot_change_a_different_view(app: AppHarness, change: str) -> None:
     _show(app)
     page = app.page
@@ -203,6 +203,10 @@ def test_late_translation_cannot_change_a_different_view(app: AppHarness, change
     if change == "refresh":
         _stub(app, nodes=[_claim(7, statement="Changed claim.")])
         page.evaluate("() => loadWorkspace()")
+    elif change == "pagehide":
+        page.evaluate("() => window.dispatchEvent(new Event('pagehide'))")
+        expect(page.locator(_BUTTON)).to_be_visible(timeout=1200)
+        expect(page.locator(_BUTTON)).to_be_enabled()
     elif change == "account":
         page.evaluate("() => document.dispatchEvent(new Event('therapy:account-changed'))")
     else:
@@ -580,3 +584,38 @@ def test_review_translated_reflection_checks_original_before_save(app: AppHarnes
     app.fast_forward(6)
     assert not page.evaluate("() => Toast.hasPendingAction()")
     assert not sent
+
+
+@pytest.mark.fake_clock
+@pytest.mark.parametrize("translated", [False, True])
+def test_pagehide_cancels_save_and_keeps_originals_actionable(app: AppHarness, translated: bool) -> None:
+    page = app.page
+    page.set_viewport_size({"width": 390, "height": 820})
+    page.evaluate("() => I18n.setLocale('pt')")
+    _stub(app, nodes=[_claim(7, status="observation", statement=_ORIGINAL),
+                      _claim(8, status="observation", statement="Descanso.", statement_language="pt")])
+    app.api[_TRANSLATE] = _result(_PORTUGUESE)
+    path = "/api/graph/nodes/8/review"
+    app.api[path] = {"ok": True}
+    page.evaluate("() => setWorkspaceVisible(true)")
+    statements = page.locator("#model-nodes .claim-statement")
+    if translated:
+        _request(app)
+        expect(statements.first).to_have_text(_PORTUGUESE)
+    saves = page.locator("#model-nodes .claim-decide .confirm")
+    saves.first.click()
+    if translated:
+        page.locator('.sheet.show .opt[data-id="confirm"]').click()
+    expect(page.locator(".toast .undo")).to_be_visible()
+    page.evaluate("() => window.dispatchEvent(new Event('pagehide'))")
+    assert not page.evaluate("() => Toast.hasPendingAction()")
+    expect(statements).to_have_text([_ORIGINAL, "Descanso."])
+    expect(page.locator("#model-nodes .claim-translation")).to_have_count(0)
+    saves.last.click()
+    expect(page.locator(".toast .undo")).to_be_visible(timeout=1200)
+    with page.expect_request("**" + path) as saved:
+        app.fast_forward(5)
+    assert saved.value.method == "POST"
+    assert saved.value.post_data_json == {
+        "decision": "save", "statement": "Descanso.", "expected_last_seen": _claim(8)["last_seen"],
+    }

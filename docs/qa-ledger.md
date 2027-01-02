@@ -2,6 +2,13 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2027-01-02 · A second Save disabled every memory card
+
+Repeated taps queued two reviews of the same observation. The second returned 409 and discarded the claims behind the visible cards. Leaving the page or starting a refresh could do the same.
+
+- In both shells at 320 and 390 px, repeat Save, queue another card and let the first commit. `test_review_queue.py` checks the pending cards and Undo toast fit, each review posts once, and Undo unlocks a rebuilt card. Force a conflict and retry both cards even if the graph reload returns 503.
+- `test_memory_translations.py` checks that leaving cancels pending writes and discards late translations. Return to plain and translated lists and verify Save posts the original wording without reopening Memories.
+
 ## 2027-01-02 · Extraction retried a long transcript without caching it
 
 In production, nine attempts across three runs hit the 1,500-token output limit. Each resent 31k–35k uncached input tokens. The extraction budget now defaults to 4,000 tokens and respects route overrides.
