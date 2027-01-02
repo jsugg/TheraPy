@@ -2,6 +2,13 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2027-01-02 · First spoken answer took 54.76 seconds
+
+Staging had loaded SmolLM3, but its first live request reused only 31 of 1,209 tokens. Reading the prompt again took 40.86 seconds. The model renders its reasoning mode before the persona, and warm-up and live requests chose different modes.
+
+- `test_warming_the_model_reads_the_persona_it_will_be_asked_to_answer_as` checks both SmolLM3 names and an unrelated model. Review the rendered prefix through the staging relay and check token reuse on the first live request after startup.
+- `test_first_spoken_answer_requires_timely_audio_and_a_real_reply` replays the delay against the voice loop verifier. In a fresh conversation, measure from the end of speech to the first voiced frame. Fail above 15 seconds or on silence, empty text or a stock fallback. Record the transcript, model and playback times separately. Repeat after idle eviction and report it separately.
+
 ## 2027-01-01 · A short reply played twice while hidden
 
 On staging v116, one typed question produced one saved “Azul.” and two audible renditions in desktop Chrome. The meter picked up 14 voiced blocks on WebRTC followed by 14 from the archive. Pipecat discarded the last partial 40 ms block in a local reproduction, so the incomplete live delivery triggered recovery.
