@@ -8936,6 +8936,16 @@ function syncPendingClaimDom(kind, claimId) {
   }
 }
 
+async function timedClaimRequest(path, options) {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(new DOMException("Request timed out", "TimeoutError")), 15000);
+  try {
+    return await api(path, { ...options, signal: controller.signal });
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 function deferClaimMutation(kind, claim, action, body = {}, restore = null, duplicate = null) {
   const key = `${kind}:${claim.id}`;
   if (!MemorySurface.current(kind, claim) || pendingClaimMutations.has(key)) return;
@@ -8946,6 +8956,16 @@ function deferClaimMutation(kind, claim, action, body = {}, restore = null, dupl
     if (pendingClaimMutations.get(key) !== pending) return;
     pendingClaimMutations.delete(key);
     syncPendingClaimDom(kind, claim.id);
+  };
+  const reconcile = () => {
+    if (pendingClaimMutations.get(key) !== pending) return;
+    // The graph settles the write even if another workspace request never returns.
+    return new Promise((resolve, reject) => {
+      loadWorkspace(false, null, () => {
+        releasePending();
+        resolve();
+      }).then(resolve, reject);
+    });
   };
   const undo = () => {
     releasePending();
@@ -8963,21 +8983,21 @@ function deferClaimMutation(kind, claim, action, body = {}, restore = null, dupl
     onUndo: undo,
     onConflict: () => loadWorkspace(),
     onExpire: async () => {
-      const controller = new AbortController();
-      const timer = window.setTimeout(() => controller.abort(new DOMException("Request timed out", "TimeoutError")), 15000);
       try {
-        await api(`/api/graph/${plural}/${claim.id}${suffix}`, {
+        await timedClaimRequest(`/api/graph/${plural}/${claim.id}${suffix}`, {
           method: action === "edit" ? "PATCH" : action === "delete" ? "DELETE" : "POST",
-          headers, body: JSON.stringify({ ...body, ...version }), signal: controller.signal,
-        }).finally(() => window.clearTimeout(timer));
-        if (pendingClaimMutations.get(key) === pending) await loadWorkspace(false, null, releasePending);
+          headers, body: JSON.stringify({ ...body, ...version }),
+        });
+        await reconcile();
+      } catch (error) {
+        if (error.name === "AbortError" || error.name === "TimeoutError") await reconcile();
+        throw error;
       } finally {
         releasePending();
       }
     },
     onError: (error) => {
       undo();
-      if (error.name === "AbortError" || error.name === "TimeoutError") void loadWorkspace();
       if (error.code === "duplicate_claim" && duplicate) return duplicate();
       if (action !== "delete") return Toast.reportFailure(error);
       console.error("[memory forget failed]", error);
@@ -10283,16 +10303,22 @@ async function loadWorkspace(opening = false, previous = null, onGraph = null) {
   for (const list of rebuilding) list.setAttribute("aria-busy", "true");
   let results;
   try {
-    const graph = () => api(`/api/graph?${params}`, { headers: MemorySurface.accountHeaders() }).then(payload => {
+    const readGraph = onGraph ? timedClaimRequest : api;
+    const finishGraph = () => {
+      const done = onGraph;
+      onGraph = null;
+      done?.();
+    };
+    const graph = () => readGraph(`/api/graph?${params}`, { headers: MemorySurface.accountHeaders() }).then(payload => {
       if (!current()) return;
       graphPayload = payload;
       MemorySurface.setClaims(payload, api, drawGraph, claimRelationship, opening === true);
-      onGraph?.();
+      finishGraph();
       renderMemoryStat(graphPayload);
       renderGraphList(graphPayload); drawGraph(graphPayload);
       renderInsights(graphPayload.pending_insights || []);
       renderBoundaries(graphPayload.boundaries || [], graphPayload.muted_themes || []);
-    });
+    }).finally(finishGraph);
     const reads = [graph, () => loadResearchDocuments(current), () => loadProactivity(current), () => api("/api/sessions")];
     results = await Promise.allSettled(reads.map((read, index) =>
       previous?.[index].status === "fulfilled" ? previous[index].value : read()));

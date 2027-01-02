@@ -4817,17 +4817,24 @@ def edit_node(node_id: int, body: GraphNodePatch) -> dict[str, object] | JSONRes
     return {"node": _model().get_node(node_id)}
 
 
-@app.post("/api/graph/{collection}/{claim_id}/review", dependencies=[Depends(_memory_account)])
+@app.post("/api/graph/{collection}/{claim_id}/review", dependencies=[Depends(_memory_account)], response_model=None)
 def review_observation(
     collection: Literal["nodes", "edges"], claim_id: int, body: ObservationReview
-) -> dict[str, bool]:
-    if not _model().review_observation(
-        "node" if collection == "nodes" else "edge",
-        claim_id,
-        "confirmed" if body.decision == "save" else "rejected",
-        body.statement,
-        expected_last_seen=body.expected_last_seen,
-    ):
+) -> dict[str, bool] | JSONResponse:
+    from therapy.knowledge.user_model import EndpointUnavailableError
+
+    try:
+        ok = _model().review_observation(
+            "node" if collection == "nodes" else "edge",
+            claim_id,
+            "confirmed" if body.decision == "save" else "rejected",
+            body.statement,
+            expected_last_seen=body.expected_last_seen,
+            raise_endpoint_error=True,
+        )
+    except EndpointUnavailableError as error:
+        return JSONResponse(status_code=409, content={"code": "endpoint_unavailable", "detail": str(error)})
+    if not ok:
         raise HTTPException(status_code=409, detail="Observation changed or unavailable")
     return {"ok": True}
 
@@ -4900,9 +4907,11 @@ def edit_edge(edge_id: int, body: GraphEdgePatch) -> dict[str, object] | JSONRes
     return {"edge": _model().get_edge(edge_id)}
 
 
-@app.post("/api/graph/edges/{edge_id}/confirm", dependencies=[Depends(_memory_account)])
-def confirm_edge(edge_id: int, body: GraphVersion | None = None) -> dict[str, object]:
+@app.post("/api/graph/edges/{edge_id}/confirm", dependencies=[Depends(_memory_account)], response_model=None)
+def confirm_edge(edge_id: int, body: GraphVersion | None = None) -> dict[str, object] | JSONResponse:
     """Explicitly validate one proposed or revalidation-due edge."""
+    from therapy.knowledge.user_model import EndpointUnavailableError
+
     model = _model()
     edge = model.get_edge(edge_id)
     if edge is None:
@@ -4912,9 +4921,14 @@ def confirm_edge(edge_id: int, body: GraphVersion | None = None) -> dict[str, ob
             status_code=409,
             detail="Only proposed or revalidation-due edges can be confirmed",
         )
-    if not _insights().resolve_claim(
-        "edge", edge_id, "confirmed", expected=body.version if body else None,
-    ):
+    try:
+        ok = _insights().resolve_claim(
+            "edge", edge_id, "confirmed", expected=body.version if body else None,
+            raise_endpoint_error=True,
+        )
+    except EndpointUnavailableError as error:
+        return JSONResponse(status_code=409, content={"code": "endpoint_unavailable", "detail": str(error)})
+    if not ok:
         raise HTTPException(status_code=409, detail="Edge state changed")
     return {"edge": model.get_edge(edge_id)}
 

@@ -36,6 +36,7 @@
       cleanupDetails: "Explanations to remove ({explanations}) · Saved copies to update ({copies}). This cannot be undone.",
       cleanupSchedules: "Removing the topic will pause scheduled check-ins ({schedules}).",
       memoryChanged: "This memory changed. Updating to the latest version.",
+      memoryEndpointUnavailable: "This connection can’t be saved because a linked memory was declined or removed.",
       pushSettings: "Settings", pushSetupFailed: "Couldn’t turn on notifications. Please try again.",
       pushPermissionGranted: "Your browser allows notifications. Turn them on here to finish setup.",
       pushPreparing: "Preparing", pushPreparingDetail: "Getting this device ready for notifications…",
@@ -104,6 +105,7 @@
       cleanupDetails: "Explicações a remover ({explanations}) · Cópias salvas a atualizar ({copies}). Essa ação não pode ser desfeita.",
       cleanupSchedules: "A remoção do tema vai pausar os agendamentos ({schedules}).",
       memoryChanged: "Esta memória mudou. Atualizando para a versão atual.",
+      memoryEndpointUnavailable: "Esta conexão não pode ser salva porque uma memória ligada foi recusada ou removida.",
       pushSettings: "Ajustes", pushSetupFailed: "Não foi possível ativar as notificações. Tente de novo.",
       pushPermissionGranted: "O navegador permite notificações. Ative-as aqui para concluir a configuração.",
       pushPreparing: "Preparando", pushPreparingDetail: "Preparando este dispositivo para receber notificações…",
@@ -172,6 +174,7 @@
       cleanupDetails: "Explicaciones para eliminar ({explanations}) · Copias guardadas para actualizar ({copies}). Esta acción no se puede deshacer.",
       cleanupSchedules: "Al eliminar el tema, se pausarán los avisos programados ({schedules}).",
       memoryChanged: "Este recuerdo cambió. Actualizando a la versión actual.",
+      memoryEndpointUnavailable: "Esta conexión no se puede guardar porque un recuerdo vinculado fue rechazado o eliminado.",
       pushSettings: "Ajustes", pushSetupFailed: "No se pudieron activar las notificaciones. Inténtalo de nuevo.",
       pushPermissionGranted: "Tu navegador permite las notificaciones. Actívalas aquí para terminar la configuración.",
       pushPreparing: "Preparando", pushPreparingDetail: "Preparando este dispositivo para recibir notificaciones…",
@@ -316,7 +319,8 @@
         options.onUndo?.();
         invalidateTranslations();
         void options.onConflict?.();
-        Toast.show({ message: I18n.t("memoryChanged"), duration: 6000 });
+        const message = error.code === "endpoint_unavailable" ? "memoryEndpointUnavailable" : "memoryChanged";
+        Toast.show({ message: I18n.t(message), duration: 6000 });
       },
     });
     listen("addEventListener");

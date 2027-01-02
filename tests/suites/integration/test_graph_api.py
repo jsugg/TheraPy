@@ -864,3 +864,60 @@ def test_uncited_rationale_cannot_survive_in_a_saved_opening(tmp_path: Path, act
     assert "reunião" not in str(service.list()).casefold()
     assert not any(row.get("rationale") for row in model.evidence("node", node))
     assert len(model.evidence("node", node)) == 4
+
+
+@pytest.mark.parametrize("action", ["review", "confirm"])
+@pytest.mark.parametrize("rejected", [False, True])
+def test_owner_edge_decision_after_thread_decay(
+    client: HttpTestClient, data_dir: Path, action: str, rejected: bool,
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    model = UserModel(data_dir)
+    thread = model.add_user_statement("thread", "Moving apartments soon.")
+    pattern = model.add_user_statement("pattern", "I plan ahead.")
+    assert thread is not None
+    assert pattern is not None
+    statement = "Moving prompts planning."
+    edge_id = None
+    for i in range(3 if action == "confirm" else 1):
+        edge_id = model.upsert_edge(
+            thread, pattern, "triggers", statement=statement,
+            session_id=f"move-{i}", evidence_key=f"planning-{i}",
+        )
+    assert edge_id is not None
+    if action == "confirm":
+        assert model.propose_edge(edge_id)
+    assert model.revalidate_stale(datetime.now(UTC) + timedelta(days=15)) == 1
+    if rejected:
+        assert model.reject_node(thread)
+    edge = model.get_edge(edge_id)
+    assert edge is not None
+    assert edge["status"] == ("proposed" if action == "confirm" else "observation")
+    if action == "confirm":
+        pending = client.get("/api/graph/pending").json()["pending_insights"]
+        assert len(pending) == 1
+        assert pending[0]["state"] == "queued"
+        assert client.post(f"/api/insights/{pending[0]['id']}/confirm").status_code == 409
+        body = {"expected_statement": statement, "expected_last_seen": edge["last_seen"]}
+    else:
+        body = {"statement": statement, "decision": "save", "expected_last_seen": edge["last_seen"]}
+    path = f"/api/graph/edges/{edge_id}/{action}"
+    response = client.post(path, json=body)
+    current = model.get_edge(edge_id)
+    assert current is not None
+    if rejected:
+        assert response.status_code == 409
+        assert response.json() == {
+            "code": "endpoint_unavailable", "detail": "Connected memory is no longer active",
+        }
+        assert current["status"] == edge["status"]
+    else:
+        assert response.status_code == 200, response.text
+        assert current["status"] == "confirmed"
+    node = model.get_node(thread)
+    assert node is not None
+    assert node["status"] == ("rejected" if rejected else "needs_revalidation")
+    if action == "confirm":
+        queue = client.get("/api/graph/pending").json()["pending_insights"]
+        assert queue[0]["state"] == ("queued" if rejected else "confirmed")

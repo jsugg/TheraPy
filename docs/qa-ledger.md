@@ -2,11 +2,12 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
-## 2027-01-02 · A second Save disabled every memory card
+## 2027-01-02 · Saving a connection failed and disabled every memory card
 
-Repeated taps queued two reviews of the same observation. The second returned 409 and discarded the claims behind the visible cards. Leaving the page or starting a refresh could do the same.
+A thread can need revalidation after 14 days while its connection remains reviewable for 56 days. Save incorrectly rejected that connection as changed. Repeated taps could also queue duplicate reviews. Either 409 discarded the claims behind every visible card.
 
-- In both shells at 320 and 390 px, repeat Save, queue another card and let the first commit. `test_review_queue.py` checks the pending cards and Undo toast fit, each review posts once, and Undo unlocks a rebuilt card. Force a conflict and retry both cards even if the graph reload returns 503.
+- `test_graph_api.py` advances a thread past 14 days. Verify direct Save and Confirm work, proactive confirmation stays blocked, and a declined endpoint returns `endpoint_unavailable`.
+- In both shells at 320 and 390 px, repeat Save and queue another card. `test_review_queue.py` checks one write per card, Undo after a rebuild, and the localized reason for a blocked connection. Stall research, then fail or stall the graph read. Check the card unlocks when the graph settles and stays locked while a timed-out write is being checked.
 - `test_memory_translations.py` checks that leaving cancels pending writes and discards late translations. Return to plain and translated lists and verify Save posts the original wording without reopening Memories.
 
 ## 2027-01-02 · Extraction retried a long transcript without caching it

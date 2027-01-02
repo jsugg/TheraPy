@@ -711,3 +711,81 @@ def test_stalled_review_times_out_and_refreshes_the_rebuilt_card(app: AppHarness
     assert retry.value.post_data_json == {
         "decision": "save", "statement": "Reconciled", "expected_last_seen": _claim("7")["last_seen"],
     }
+
+
+@pytest.mark.fake_clock
+@pytest.mark.parametrize("failure", ["503", "timeout"])
+def test_post_write_graph_failure_unlocks_before_research(app: AppHarness, failure: str) -> None:
+    page = app.page
+    first, _ = _observations(app, 390)
+    _confirm(first).click()
+    app.hang("/api/research")
+    app.hang("/api/graph")
+    with page.expect_request(lambda r: r.url.split("?")[0].endswith("/api/graph")):
+        app.fast_forward(5)
+    expect(first).to_have_js_property("inert", True)
+    if failure == "503":
+        app.held["/api/graph"].pop().fulfill(status=503, json={"detail": "Unavailable"})
+    else:
+        app.fast_forward(15)
+    expect(first).to_have_js_property("inert", False, timeout=1500)
+    expect(page.locator("#model-nodes")).to_have_attribute("aria-busy", "true")
+    _confirm(first).click()
+    page.locator(".toast .undo").click()
+
+
+@pytest.mark.fake_clock
+def test_write_timeout_keeps_reconciliation_pending(app: AppHarness) -> None:
+    page = app.page
+    first, _ = _observations(app, 390)
+    path = "/api/graph/nodes/7/review"
+    app.hang(path)
+    _confirm(first).click()
+    with page.expect_request("**" + path):
+        app.fast_forward(5)
+    app.hang("/api/graph")
+    app.hang("/api/research")
+    with page.expect_request(lambda r: r.url.split("?")[0].endswith("/api/graph")):
+        app.fast_forward(15)
+    expect(first).to_have_js_property("inert", True, timeout=1500)
+    expect(first).to_have_attribute("data-pending-action", "review")
+    _confirm(first).evaluate("button => button.click()")
+    expect(page.locator(".toast.show")).to_have_count(0)
+    app.answer_held("/api/graph", app.api["/api/graph"])
+    expect(first).to_have_js_property("inert", False)
+    expect(page.locator(".toast.show")).to_contain_text(_t(app, "I18n.t('requestFailed')"))
+    expect(page.locator("#model-nodes")).to_have_attribute("aria-busy", "true")
+    assert not page.evaluate("() => Toast.hasPendingAction()")
+
+
+@pytest.mark.fake_clock
+@pytest.mark.parametrize(("locale", "message"), [
+    ("en", "This connection can’t be saved because a linked memory was declined or removed."),
+    ("pt", "Esta conexão não pode ser salva porque uma memória ligada foi recusada ou removida."),
+    ("es", "Esta conexión no se puede guardar porque un recuerdo vinculado fue rechazado o eliminado."),
+])
+def test_unavailable_endpoint_explains_conflict_and_allows_next_save(
+    app: AppHarness, locale: str, message: str,
+) -> None:
+    page = app.page
+    page.set_viewport_size({"width": 320, "height": 820})
+    page.evaluate("lang => I18n.setLocale(lang)", locale)
+    nodes = [_claim("7", status="confirmed"), _claim("8", status="observation")]
+    edge = _claim("9", status="observation", type="triggers", src="7", dst="8")
+    _stub(app, nodes=nodes, edges=[edge])
+    _open_memories(app)
+    page.route("**/api/graph/edges/9/review", lambda route: route.fulfill(
+        status=409, json={"code": "endpoint_unavailable", "detail": "Connected memory is no longer active"}))
+    _confirm(page.locator("#model-edges")).click()
+    _stub(app, nodes=nodes)
+    with page.expect_response(lambda r: r.url.split("?")[0].endswith("/api/graph")):
+        app.fast_forward(5)
+    expect(page.locator("#model-edges article")).to_have_count(0)
+    expect(page.locator(".toast.show .msg")).to_have_text(message, timeout=1500)
+    _fits(page.locator(".toast.show"))
+    path = "/api/graph/nodes/8/review"
+    app.api[path] = {"ok": True}
+    _confirm(page.locator("#model-nodes")).click()
+    with page.expect_request("**" + path) as saved:
+        app.fast_forward(5)
+    assert saved.value.method == "POST"
