@@ -5,6 +5,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import Request, Route, expect
 
 from tests.suites.dom.harness import ORIGIN, AppHarness
@@ -279,7 +280,22 @@ def test_reopen_after_pin_reuses_the_confirmed_tail_unless_the_key_stalls(
                 db.close();
               };
             })""", timeout=4000)
-    assert sorted(reads) == sorted(["key", "1" if stalled else "a" * 64])
+    try:
+        assert sorted(reads) == sorted(["key", "1" if stalled else "a" * 64])
+    except AssertionError as error:
+        error.add_note(f"{installed=} {stalled=} request order={reads!r} held keys={len(held)}")
+        try:
+            timing = page.evaluate("""() => {
+              const paths = ["/api/auth/unlock/pin", "/api/auth/transcript-cache", "/api/resumable"];
+              return performance.getEntriesByType("resource")
+                .map(({name, startTime, responseEnd}) => ({path: new URL(name).pathname, startTime, responseEnd}))
+                .filter(entry => paths.includes(entry.path));
+            }""")
+        except PlaywrightError as unavailable:
+            error.add_note(f"Resource timing unavailable: {unavailable}")
+        else:
+            error.add_note(f"Reopen resource timing (ms since navigation): {timing}")
+        raise
     if stalled:
         assert len(held) == 1
         held[0].abort()

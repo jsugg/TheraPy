@@ -7,13 +7,12 @@ import pytest
 from tests.suites.dom import (
     test_a_re_press_while_a_turn_is_stopping_keeps_both_whole as pair,
 )
-from tests.suites.dom.harness import WORKLET_ONLY, AppHarness
+from tests.suites.dom.harness import AppHarness
 from tests.suites.dom.ramp_microphone import wire_turns
 
 pytestmark = pytest.mark.dom
 
 
-@WORKLET_ONLY
 def test_two_hold_wire_pcm_matches_raw_input_before_the_batcher(app: AppHarness):
     app.page.add_init_script(_OBSERVE)
     path = Path(__file__).parents[3] / "src/therapy/server/static/capture-v62/render-worklet.js"
