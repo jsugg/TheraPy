@@ -45,12 +45,14 @@ from av import AudioFrame
 from kokoro_onnx import Kokoro
 from pipecat.services.kokoro.tts import KOKORO_CACHE_DIR
 
+from therapy.dialogue.dispatch import reply_fallback, unavailable_reply
 from therapy.observability.interactions import JsonValue, require_json_object
 
 SERVER = "http://localhost:8000"
 RATE = 48_000
 FRAME_SAMPLES = RATE // 50  # 20 ms
 VOICED_RMS = 200.0  # int16 RMS above which a frame counts as bot speech
+FIRST_REPLY_LIMIT_S = 15.0
 SCRIPT_NAME = "verify_voice_text_loop"
 SCENARIOS = frozenset({"voice-text-loop"})
 
@@ -302,6 +304,14 @@ async def spoken_turn(
 
     ttfa = f"{first_audio - ended:.2f}s" if first_audio else "NO AUDIO"
     checks: list[str] = []
+    if not results:
+        if first_audio is not None and first_audio - ended > FIRST_REPLY_LIMIT_S:
+            checks.append(f"first audio: MISMATCH (limit {FIRST_REPLY_LIMIT_S}s)")
+        language = _text(bot_msg.get("language"))
+        if _text(bot_msg.get("text")).strip() in {
+            "", unavailable_reply(language), reply_fallback(language),
+        }:
+            checks.append("first reply: MISMATCH (empty or fallback)")
     if expect_user:
         detected = user_msg.get("language")
         checks.append(

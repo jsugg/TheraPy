@@ -15,6 +15,7 @@ import pytest
 # what keeps this off the host — the host can import pipecat, at deliberately
 # older pins (onnxruntime 1.23.2, numba 0.62.1, numpy 2.3.5), so a host run here
 # would answer for a stack that is not the shipped one.
+from therapy.dialogue.dispatch import reply_fallback, unavailable_reply
 from therapy.dialogue.policy import build_system_prompt
 from therapy.dialogue.reply_warmth import wake_the_reply_model as prewarm_llm
 from therapy.integrations.pipecat.pipeline import (
@@ -29,6 +30,47 @@ from therapy.perception.stt import SUPPORTED_LANGUAGES
 
 def test_language_enum_covers_supported_set() -> None:
     assert set(LANGUAGE_ENUM) == set(SUPPORTED_LANGUAGES)
+
+
+@pytest.mark.parametrize(
+    ("delay", "reply", "passes"),
+    [
+        (15.0, "Verde.", True),
+        (15.01, "Verde.", False),
+        (54.76, "Verde.", False),
+        (1.0, unavailable_reply("pt"), False),
+        (1.0, reply_fallback("pt"), False),
+        (1.0, " ", False),
+    ],
+)
+def test_first_spoken_answer_requires_timely_audio_and_a_real_reply(
+    monkeypatch: pytest.MonkeyPatch, delay: float, reply: str, passes: bool
+) -> None:
+    import numpy as np
+
+    from tests.scripts import verify_voice_text_loop as loop
+
+    obs = loop.Observations()
+
+    async def finish_speech(mic: loop.UserAudioTrack) -> float:
+        obs.transcripts.extend(
+            [
+                {"role": "user", "language": "pt", "text": "Qual é a cor da grama?"},
+                {"role": "assistant", "language": "pt", "text": reply},
+            ]
+        )
+        obs.voiced_at.extend([9.9, 10.0 + delay])
+        return 10.0
+
+    monkeypatch.setattr(loop, "wait_speech_end", finish_speech)
+    results: list[str] = []
+    asyncio.run(
+        loop.spoken_turn(
+            "pt", np.zeros(960, dtype=np.int16), loop.UserAudioTrack(), obs, results,
+            expect_user="pt", expect_reply="pt",
+        )
+    )
+    assert ("MISMATCH" not in results[0]) is passes, results
 
 
 def test_llm_factory_rejects_unknown_provider(
@@ -160,8 +202,16 @@ def _record_llm_requests(
     return sent
 
 
+@pytest.mark.parametrize(
+    ("model", "suffix"),
+    [
+        ("pedrolucas/smollm3:3b-q4_k_m", "\n/no_think"),
+        ("therapy-smollm3-capped:latest", "\n/no_think"),
+        ("therapy-gemma4-e4b-capped:latest", ""),
+    ],
+)
 def test_warming_the_model_reads_the_persona_it_will_be_asked_to_answer_as(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, model: str, suffix: str
 ) -> None:
     """The point: a warm-up that warms the wrong thing saves nobody anything.
 
@@ -173,6 +223,7 @@ def test_warming_the_model_reads_the_persona_it_will_be_asked_to_answer_as(
     not the point.
     """
     monkeypatch.setenv("THERAPY_LLM", "ollama")
+    monkeypatch.setenv("THERAPY_LLM_MODEL", model)
     monkeypatch.setenv("OLLAMA_BASE_URL", "http://model-host:11434/v1")
     monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
     sent = _record_llm_requests(monkeypatch)
@@ -187,11 +238,10 @@ def test_warming_the_model_reads_the_persona_it_will_be_asked_to_answer_as(
     assert isinstance(payload, bytes), "the warm-up sent no body to warm anything with"
     body = cast("Mapping[str, object]", json.loads(payload))
     messages = cast("Sequence[Mapping[str, object]]", body.get("messages", []))
-    assert any(
-        message.get("role") == "system"
-        and message.get("content") == build_system_prompt()
-        for message in messages
-    ), "the warm-up read a different persona than the one that answers me"
+    # SmolLM3 consumes the directive before rendering the persona. The staging
+    # relay forwards messages but strips native options such as "think".
+    assert body["model"] == model
+    assert messages[0] == {"role": "system", "content": build_system_prompt() + suffix}
     options = cast("Mapping[str, object]", body.get("options", {}))
     assert options.get("num_predict") == 1, (
         f"the warm-up asked for {options.get('num_predict')} tokens of a reply "

@@ -115,13 +115,19 @@ def wake_the_reply_model() -> None:
     from therapy.dialogue.policy import build_system_prompt
 
     base_url, model = ollama_endpoint()
+    prompt = build_system_prompt()
+    family = model.rsplit("/", 1)[-1].split(":", 1)[0].lower()
+    if family in {"smollm3", "therapy-smollm3-capped"}:
+        # SmolLM3 renders reasoning mode before the persona. Match the live
+        # reasoning_effort="none" even through relays that drop native "think".
+        prompt += "\n/no_think"
     request = urllib.request.Request(
         f"{_ollama_native_root(base_url)}/api/chat",
         data=json.dumps(
             {
                 "model": model,
                 "messages": [
-                    {"role": "system", "content": build_system_prompt()},
+                    {"role": "system", "content": prompt},
                     {"role": "user", "content": _LLM_PREWARM_UTTERANCE},
                 ],
                 # The native surface spells the reply cap this way, and takes
