@@ -1321,7 +1321,7 @@ def test_a_model_takes_its_name_only_whole(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(("file", "expected"), [
     ("app.js", "account voice layout menu"),
-    ("capture-v62/app.js", "account voice layout menu durability mic"),
+    ("capture-v62/app.js", "account voice layout menu durability mic playout"),
     ("capture-v62/capture-core.js", "durability"),
     ("capture-v62/capture-graph.js", "durability"),
     ("capture-v62/capture-runtime.js", "durability reload"),
@@ -1359,8 +1359,15 @@ def test_changed_paths_only_prioritize_the_browser_plan(tmp_path: Path) -> None:
         "tests/suites/dom/test_signin_password_reset.py": "registration",
         "tests/suites/dom/test_ui_polish_layout.py": "registration layout",
         "src/therapy/server/static/app.js": "account voice layout menu",
-        "src/therapy/server/static/capture-v62/app.js": "account voice layout menu durability mic",
+        "src/therapy/server/static/capture-v62/app.js": "account voice layout menu durability mic playout",
         "tests/suites/dom/test_capture_v62_a_hold_the_page_unloads_during_is_kept.py": "durability",
+        "src/therapy/integrations/pipecat/pipeline.py": "playout",
+        "src/therapy/server/static/companion.js": "playout",
+        "tests/suites/dom/reply_playback_fixture.js": "playout",
+        "tests/suites/dom/test_background_voice_continuity.py": "playout",
+        "tests/suites/integration/test_pipecat_voice_archiver.py": "playout",
+        "other/pipeline.py": "",
+        "other/reply_playback_fixture.js": "",
         "tests/suites/dom/test_capture_pagehide.py": "durability",
         "tests/suites/dom/test_capture_startup.py": "durability",
         "other/test_capture_startup.py": "",
@@ -1452,6 +1459,12 @@ def test_dom_priorities_preserve_the_balanced_plan(tmp_path: Path) -> None:
         "tests/suites/dom/test_device_unlock.py::test_a_computer_needs_no_mouse",
     ]
     assert (REPO_ROOT / menu_file).read_text().splitlines() == menu
+    playout = {
+        "tests/suites/dom/test_background_voice_continuity.py::"
+        f"test_hidden_one_word_answer_is_heard_once_across_rtp_and_archive[{variant}]"
+        for variant in ("False-False", "False-True", "True-False", "True-True")
+    }
+    targets.append("tests/suites/dom/test_background_voice_continuity.py")
     mic = {
         "tests/suites/dom/test_capture_v62_a_released_turn_drains_only_on_proof.py::"
         "test_a_new_microphone_mid_hold_is_never_read_for_the_old_ones_turn",
@@ -1499,9 +1512,10 @@ def test_dom_priorities_preserve_the_balanced_plan(tmp_path: Path) -> None:
     voice_nodes = {n for n in nodes if n in selectors or n.partition("::")[0] == selectors[-1]}
     assert set(selectors[:2]) < voice_nodes
     shards, _, _ = ci_shard_tests.build_shard_plan(nodes, 3)
-    groups = ("account", "registration", "voice", "watchdog", "layout", "menu", "durability", "reload", "mic")
-    for active in ("", *groups, " ".join(groups)):
-        with patch.dict(os.environ, CI_DOM_PRIORITIES=active), patch.object(
+    groups = ("account", "registration", "voice", "watchdog", "layout", "menu", "durability", "reload", "mic", "playout")
+    for value in ("", *groups, " ".join(groups)):
+        active = value.split()
+        with patch.dict(os.environ, CI_DOM_PRIORITIES=value), patch.object(
             ci_shard_tests, "collect_nodeids", return_value=nodes,
         ):
             assert ci_shard_tests.main(["plan-all", "--shards", "3", "--out-dir", str(tmp_path), *targets]) == 0
@@ -1539,6 +1553,8 @@ def test_dom_priorities_preserve_the_balanced_plan(tmp_path: Path) -> None:
             expected.update(reload_cases)
         if "mic" in active:
             expected.update(mic)
+        if "playout" in active:
+            expected.update(playout)
         assert sorted(priorities) == sorted(expected)
 
 
@@ -2110,6 +2126,7 @@ def test_early_contracts_run_before_the_shard_plans() -> None:
         "test_clock_proof_refreshes_unsafe_first_checkpoint_and_guards_edges",
         "tests/suites/unit/test_ordered_dispatch_http.py::test_ordered_dispatch_preserves_capture_mode_on_voice_upload",
         "tests/suites/unit/test_capture_smart_turn_endpoint.py::test_smart_turn_fallback_smoke",
+        "tests/suites/unit/test_reverify_b_carriers.py::test_field_ac10_probe_matches_capture_v62_lifecycle_listener",
         "tests/suites/unit/test_backup_reader.py::test_reader_export_preserves_every_source_byte_and_job",
         "tests/suites/unit/test_password_policy.py",
         "tests/suites/unit/test_account_unlock.py::test_the_right_pin_unlocks_and_marks_the_unlock_time",

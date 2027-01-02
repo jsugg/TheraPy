@@ -277,6 +277,15 @@ _RELOAD_CASES.update(
     f"{_RUNTIME_MODULE}::test_released_draft_waits_for_the_prior_live_upload[{settle}]"
     for settle in ("ack", "expire", "pass")
 )
+_PLAYOUT_MODULE = "tests/suites/dom/test_background_voice_continuity.py"
+_PLAYOUT_PATHS = {
+    "src/therapy/integrations/pipecat/pipeline.py",
+    "src/therapy/server/static/capture-v62/app.js",
+    "src/therapy/server/static/companion.js",
+    "tests/suites/dom/reply_playback_fixture.js",
+    "tests/suites/integration/test_pipecat_voice_archiver.py",
+    _PLAYOUT_MODULE,
+}
 _WATCHDOG_PATHS = {
     "scripts/watchdog.py",
     "src/therapy/server/static/ui/reconnect.js",
@@ -333,6 +342,8 @@ def _dom_priorities(changed: Sequence[str]) -> list[str]:
         groups.append("reload")
     if "src/therapy/server/static/capture-v62/app.js" in changed:
         groups.append("mic")
+    if _PLAYOUT_PATHS.intersection(changed):
+        groups.append("playout")
     return groups
 
 
@@ -371,6 +382,9 @@ def _priority_nodes(nodeids: Sequence[str], groups: Sequence[str]) -> set[str]:
             "tests/suites/dom/test_voice_capture_arming.py::test_ended_conversation_releases_pending_flush_sender_ownership",
             "tests/suites/dom/test_voice_turn_delivery.py::test_the_native_recorder_keeps_the_next_turn_after_reconnect",
         })
+    if "playout" in groups:
+        case = f"{_PLAYOUT_MODULE}::test_hidden_one_word_answer_is_heard_once_across_rtp_and_archive"
+        priority.update(node for node in nodeids if node.partition("[")[0] == case)
     return priority
 
 

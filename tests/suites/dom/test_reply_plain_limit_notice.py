@@ -3,6 +3,9 @@
 import pytest
 
 from tests.suites.dom.harness import CAPTURE_KINDS, AppHarness, use_capture_kind
+from tests.suites.dom.test_a_message_finished_as_its_channel_opens_stays_in_its_conversation import (
+    _freeze,  # pyright: ignore[reportPrivateUsage]
+)
 from tests.suites.dom.test_voice_turn_terminal_disposition import (
     VOICE_MESSAGE_NOT_ANSWERED,
     VOICE_MESSAGE_STILL_PROCESSING,
@@ -199,6 +202,8 @@ def test_late_outbox_restoration_rebases_all_voice_timers(
             "acceptance": "durable_audio",
         }
     )
+    # Keep browser round trips out of the 200 ms margin before the second read.
+    _freeze(app)
     # Supply the first-render timestamp at the point where late IndexedDB
     # adoption hands it to the clock rebasing code.
     app.page.evaluate(
@@ -227,6 +232,7 @@ def test_late_outbox_restoration_rebases_all_voice_timers(
     assert app.page.locator('[data-voice-retryable="true"]').count() == 0
     # Nobody answers: told a patience after it was first drawn, those eight seconds included.
     app.page.evaluate("() => { window.setTimeout = window.__unstretched; }")
+    app.page.clock.resume()
     assert 150 <= app.let_the_tries_run_out(within=230) <= 210
     assert app.page.get_by_text(VOICE_MESSAGE_NOT_ANSWERED, exact=False).count() == 1
 

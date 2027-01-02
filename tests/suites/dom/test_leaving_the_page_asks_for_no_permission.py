@@ -71,3 +71,5 @@ def test_leaving_talks_only_to_the_pages_own_server(
 
     own = urlsplit(ORIGIN).netloc
     assert [url for url in asked if urlsplit(url).netloc != own] == []
+    if shell == "v62" and leaving == "another tab":
+        assert [url for url in asked if urlsplit(url).path == "/api/voice/disconnect"] == []

@@ -1786,7 +1786,6 @@ def _assert_render_pair(
     return left, right
 
 
-@WORKLET_ONLY
 def test_worklet_re_press_under_worker_lag_keeps_both_turns_whole(app: AppHarness) -> None:
     _open_worklet_overlap(app, frame_tail=True)
     marks = _run_timeline(app, stall_ms=600, gap_ms=50)
@@ -1819,7 +1818,6 @@ def test_worklet_later_turn_ready_first_still_sends_both_in_order(app: AppHarnes
     _assert_render_pair(app, marks, raw_endpoint_case="later-ready")
 
 
-@WORKLET_ONLY
 def test_worklet_press_just_after_release_sends_both_turns_whole(app: AppHarness) -> None:
     _open_worklet_overlap(app, frame_tail=True)
     marks = _run_timeline(app, gap_ms=50)

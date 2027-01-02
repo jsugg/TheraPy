@@ -303,6 +303,7 @@ test-smoke: ## Browser-free capture, backup, password, PIN, route and client con
 		tests/suites/dom/test_capture_clock_checkpoint_refresh.py::test_clock_proof_refreshes_unsafe_first_checkpoint_and_guards_edges \
 		tests/suites/unit/test_ordered_dispatch_http.py::test_ordered_dispatch_preserves_capture_mode_on_voice_upload \
 		tests/suites/unit/test_capture_smart_turn_endpoint.py::test_smart_turn_fallback_smoke \
+		tests/suites/unit/test_reverify_b_carriers.py::test_field_ac10_probe_matches_capture_v62_lifecycle_listener \
 		tests/suites/unit/test_backup_reader.py::test_reader_export_preserves_every_source_byte_and_job \
 		tests/suites/unit/test_password_policy.py \
 		tests/suites/unit/test_account_unlock.py::test_the_right_pin_unlocks_and_marks_the_unlock_time \

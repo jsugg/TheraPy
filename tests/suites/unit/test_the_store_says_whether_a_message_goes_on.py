@@ -4,6 +4,7 @@ claims nothing once a live conversation has the session."""
 
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -118,6 +119,23 @@ def test_a_message_may_go_on_for_one_pause_after_its_newest_part(
     assert _goes_on(store, session, "first", pause_s=_PAUSE_S)
     monkeypatch.setattr(memory, "time", SimpleNamespace(time=lambda: stored + _PAUSE_S))
     assert not _goes_on(store, session, "first", pause_s=_PAUSE_S)
+
+
+@pytest.mark.parametrize(
+    ("offset_s", "continues"), [(-0.001, True), (0.0, False)], ids=["just-before", "at-expiry"]
+)
+def test_the_pause_expires_from_the_stored_intake_time(
+    store: MemoryStore, monkeypatch: pytest.MonkeyPatch, offset_s: float, continues: bool,
+) -> None:
+    session = store.create_session()
+    _say(store, session, "first")
+    _recognise(store, session, "first")
+    intake = store.voice_intake("first", include_pcm=False)
+    assert intake is not None
+    expires = datetime.fromisoformat(intake.created_at).timestamp() + _PAUSE_S
+    monkeypatch.setattr(memory, "time", SimpleNamespace(time=lambda: expires + offset_s))
+
+    assert _goes_on(store, session, "first", pause_s=_PAUSE_S) is continues
 
 
 def test_a_push_to_talk_message_is_over_when_it_is_stored(store: MemoryStore) -> None:

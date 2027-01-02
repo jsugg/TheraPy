@@ -286,15 +286,17 @@ def _misplaced_container_tests(session: pytest.Session) -> list[str]:
     """
     if Path("/.dockerenv").exists():
         return []
-    try:
-        container_half = set(partition_integration_files()["container"])
-    except OSError:
-        return []  # the partition is verify_lanes' problem to report, not ours
     selected = {
         item.nodeid.split("::", 1)[0]
         for item in session.items
         if item.nodeid.startswith("tests/suites/integration/")
     }
+    if not selected:
+        return []
+    try:
+        container_half = set(partition_integration_files()["container"])
+    except OSError:
+        return []  # the partition is verify_lanes' problem to report, not ours
     return sorted(selected & container_half)
 
 
